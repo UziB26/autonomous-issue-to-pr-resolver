@@ -1,0 +1,555 @@
+"""3-stage Test-Driven Autonomous Issue-to-PR Resolver state machine."""
+
+from __future__ import annotations
+
+import ast
+import json
+import logging
+import time
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from app.config import Settings
+from app.github_client import GitHubClient
+from app.llm_client import AsyncLLMClient
+from app.sandbox import WorktreeSandbox
+from app.schemas import (
+    IssueContext,
+    PatchOutcome,
+    ReproductionResult,
+    ResolutionResult,
+    VerificationGateReport,
+)
+from app.tools import SandboxToolRegistry, is_protected_path
+
+logger = logging.getLogger(__name__)
+
+REPRO_TOOLS = {
+    "search_symbol",
+    "read_file_lines",
+    "list_files",
+    "create_test_file",
+    "run_pytest",
+}
+
+PATCH_TOOLS = {
+    "search_symbol",
+    "read_file_lines",
+    "list_files",
+    "apply_search_replace",
+    "run_pytest",
+    "run_ruff",
+}
+
+
+def _file_contains_assert(file_path: Path) -> bool:
+    """Return True if the Python file parses cleanly and contains at least one assert statement."""
+    if not file_path.is_file():
+        return False
+    try:
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+    except (SyntaxError, OSError):
+        return False
+    return any(isinstance(node, ast.Assert) for node in ast.walk(tree))
+
+
+def _format_issue_prompt(issue: IssueContext) -> str:
+    parts = [
+        f"Issue #{issue.issue_number}: {issue.title}",
+        f"Repository: {issue.owner}/{issue.repo}",
+    ]
+    if issue.labels:
+        parts.append(f"Labels: {', '.join(issue.labels)}")
+    parts.append("\n### Description\n" + (issue.body or "(no description provided)"))
+    if issue.comments:
+        parts.append("\n### Comments\n" + "\n\n".join(issue.comments))
+    return "\n".join(parts)
+
+
+def _build_repro_system_prompt() -> str:
+    schema = json.dumps(ReproductionResult.model_json_schema(), indent=2)
+    return (
+        "You are an autonomous software engineer executing Stage 1: Reproduce & Localize.\n"
+        "Your ONLY goal in this stage is to:\n"
+        "1. Explore the repository with `list_files`, `search_symbol`, and `read_file_lines`.\n"
+        "2. Identify the root cause of the reported bug.\n"
+        "3. Write a minimal pytest reproduction test under `tests/` via `create_test_file`.\n"
+        "   The test MUST use explicit `assert` statements that expose the bug.\n"
+        "4. Run `run_pytest` on the reproduction test and confirm it FAILS on base code.\n"
+        "Do NOT modify production source files in this stage.\n\n"
+        "Once you have confirmed the reproduction test fails (or cannot be reproduced), "
+        "respond with ONLY a ```json fenced block matching this Pydantic schema:\n"
+        f"{schema}"
+    )
+
+
+def _build_patch_system_prompt(repro: ReproductionResult) -> str:
+    schema = json.dumps(PatchOutcome.model_json_schema(), indent=2)
+    return (
+        "You are an autonomous software engineer executing Stage 2: Patch & Iterate.\n"
+        f"A failing reproduction test already exists at `{repro.repro_test_file}` "
+        f"(`{repro.repro_test_name}`).\n"
+        "Rules:\n"
+        "1. Use `apply_search_replace` to apply minimal fixes to production source files.\n"
+        "2. You are STRICTLY FORBIDDEN from weakening or deleting the reproduction test.\n"
+        "3. Never touch protected files (.env*, .git/**, .github/workflows/**, "
+        "pyproject.toml, uv.lock).\n"
+        "4. Run `run_pytest` on the reproduction test and full `tests/`, plus `run_ruff` on `.`.\n"
+        "5. Keep the diff small, clean, and well-typed.\n\n"
+        "When tests and ruff pass, respond with ONLY a ```json fenced block matching this schema:\n"
+        f"{schema}"
+    )
+
+
+async def _run_agent_loop(
+    *,
+    llm_client: AsyncLLMClient,
+    tools: SandboxToolRegistry,
+    messages: list[dict[str, Any]],
+    allowed_tools: set[str],
+    max_iterations: int,
+    stage: str,
+    trace_id: str,
+    response_model: type[BaseModel],
+) -> tuple[BaseModel | None, int, int]:
+    """Execute a bounded tool-calling loop and parse the final structured output."""
+    total_tokens = 0
+    tool_calls_count = 0
+    tool_schemas = tools.openai_tool_schemas(allowed_tools=allowed_tools)
+    final_content = ""
+
+    for iteration in range(max_iterations):
+        is_last = iteration == max_iterations - 1
+        response = await llm_client.chat_completion(
+            messages,
+            stage=stage,
+            trace_id=trace_id,
+            tools=None if is_last else tool_schemas,
+        )
+        total_tokens += response.total_tokens
+        messages.append(response.to_assistant_message())
+
+        if response.tool_calls and not is_last:
+            for tc in response.tool_calls:
+                tool_calls_count += 1
+                try:
+                    args = json.loads(tc.arguments) if tc.arguments.strip() else {}
+                    if not isinstance(args, dict):
+                        raise ValueError("Tool arguments must be a JSON object.")
+                except (json.JSONDecodeError, ValueError) as exc:
+                    result_text = f"ERROR (InvalidArguments): {exc}"
+                else:
+                    if tc.name not in allowed_tools:
+                        result_text = f"ERROR: Tool {tc.name!r} is not allowed in stage {stage!r}."
+                    else:
+                        result_text = await tools.dispatch(tc.name, args)
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": result_text,
+                    }
+                )
+            continue
+
+        final_content = response.content
+        break
+
+    if not final_content.strip():
+        return None, total_tokens, tool_calls_count
+
+    try:
+        parsed, repair_tokens = await llm_client.parse_structured(
+            final_content,
+            response_model,
+            messages=messages,
+            stage=stage,
+            trace_id=trace_id,
+        )
+        total_tokens += repair_tokens
+        return parsed, total_tokens, tool_calls_count
+    except Exception as exc:
+        logger.warning("Failed to parse %s in stage %s: %s", response_model.__name__, stage, exc)
+        return None, total_tokens, tool_calls_count
+
+
+async def verify_worktree(
+    worktree_path: Path,
+    sandbox: WorktreeSandbox,
+    tools: SandboxToolRegistry,
+    repro_test_file: str,
+    max_diff_lines: int,
+) -> VerificationGateReport:
+    """Deterministic Stage 3 verification gate; never trusts LLM self-reports."""
+    failure_reasons: list[str] = []
+
+    # 1. Confirm reproduction test file exists and still has assert statements
+    repro_path = (worktree_path / repro_test_file).resolve()
+    repro_has_asserts = _file_contains_assert(repro_path)
+    if not repro_has_asserts:
+        failure_reasons.append(
+            f"Reproduction test `{repro_test_file}` is missing, invalid Python, "
+            "or contains no `assert` statements."
+        )
+
+    # 2. Run reproduction test
+    if repro_has_asserts:
+        repro_rc, repro_out = await tools.run_pytest_raw(repro_test_file)
+        repro_test_passed = repro_rc == 0
+        if not repro_test_passed:
+            failure_reasons.append(
+                f"Reproduction test `{repro_test_file}` failed (exit_code={repro_rc}): "
+                f"{repro_out.splitlines()[-1] if repro_out.strip() else 'no output'}"
+            )
+    else:
+        repro_test_passed = False
+
+    # 3. Run full pytest suite
+    suite_rc, suite_out = await tools.run_pytest_raw("tests/")
+    full_suite_passed = suite_rc == 0
+    if not full_suite_passed:
+        failure_reasons.append(
+            f"Full pytest suite failed (exit_code={suite_rc}): "
+            f"{suite_out.splitlines()[-1] if suite_out.strip() else 'no output'}"
+        )
+
+    # 4. Run ruff check
+    ruff_rc, ruff_out = await tools.run_ruff_raw(".")
+    ruff_clean = ruff_rc == 0
+    if not ruff_clean:
+        failure_reasons.append(
+            f"Ruff lint check failed (exit_code={ruff_rc}): "
+            f"{ruff_out.splitlines()[0] if ruff_out.strip() else 'lint errors'}"
+        )
+
+    # 5. Diff size & protected file checks
+    diff_line_count, changed_files = await sandbox.get_diff_stats()
+    if diff_line_count <= 0:
+        failure_reasons.append("Diff is empty (0 modified lines).")
+    elif diff_line_count > max_diff_lines:
+        failure_reasons.append(
+            f"Diff too large: {diff_line_count} changed lines exceeds limit of {max_diff_lines}."
+        )
+
+    touched_protected = [f for f in changed_files if is_protected_path(f)]
+    protected_files_untouched = len(touched_protected) == 0
+    if not protected_files_untouched:
+        failure_reasons.append(
+            f"Protected files were modified: {', '.join(touched_protected)}"
+        )
+
+    passed = (
+        repro_has_asserts
+        and repro_test_passed
+        and full_suite_passed
+        and ruff_clean
+        and 0 < diff_line_count <= max_diff_lines
+        and protected_files_untouched
+    )
+
+    return VerificationGateReport(
+        passed=passed,
+        repro_test_passed=repro_test_passed,
+        full_suite_passed=full_suite_passed,
+        ruff_clean=ruff_clean,
+        diff_line_count=diff_line_count,
+        protected_files_untouched=protected_files_untouched,
+        failure_reasons=failure_reasons,
+    )
+
+
+def _format_pr_body(
+    issue: IssueContext,
+    repro: ReproductionResult,
+    patch: PatchOutcome,
+    verification: VerificationGateReport,
+    *,
+    total_tokens: int,
+    tool_calls_count: int,
+    elapsed_seconds: float,
+    trace_id: str,
+) -> str:
+    def _mark(ok: bool) -> str:
+        return "x" if ok else " "
+
+    modified = "\n".join(f"- `{f}`" for f in patch.modified_files) or "- (see diff)"
+    return (
+        f"Closes #{issue.issue_number}\n\n"
+        f"## Root Cause\n{patch.root_cause_explanation}\n\n"
+        f"## Fix Summary\n{patch.fix_summary}\n\n"
+        f"### Modified Files\n{modified}\n\n"
+        f"### Reproduction Test\n- `{repro.repro_test_file}::{repro.repro_test_name}`\n\n"
+        f"## Verification Gate\n"
+        f"- [{_mark(verification.repro_test_passed)}] Reproduction test passes\n"
+        f"- [{_mark(verification.full_suite_passed)}] Full `pytest` suite passes\n"
+        f"- [{_mark(verification.ruff_clean)}] `ruff check .` clean\n"
+        f"- [{_mark(verification.protected_files_untouched)}] Protected files untouched\n"
+        f"- Diff size: **{verification.diff_line_count}** changed lines\n\n"
+        f"## Telemetry\n"
+        f"- Trace ID: `{trace_id}`\n"
+        f"- Total Tokens: `{total_tokens}`\n"
+        f"- Tool Calls: `{tool_calls_count}`\n"
+        f"- Elapsed: `{elapsed_seconds:.2f}s`\n"
+    )
+
+
+def _format_failure_comment(
+    issue: IssueContext,
+    stage: str,
+    reasons: list[str],
+    trace_id: str,
+) -> str:
+    bullet_list = "\n".join(f"- {r}" for r in reasons) or "- Unknown error"
+    return (
+        f"### Autonomous Issue Resolver — No PR Opened\n\n"
+        f"Automated resolution for #{issue.issue_number} stopped during **{stage}** "
+        f"and did not open a Pull Request.\n\n"
+        f"**Reasons:**\n{bullet_list}\n\n"
+        f"_Trace ID: `{trace_id}`_\n"
+    )
+
+
+async def resolve_issue(
+    issue: IssueContext,
+    config: Settings,
+    dry_run: bool = False,
+    *,
+    llm_client: AsyncLLMClient | None = None,
+    github_client: GitHubClient | None = None,
+    on_stage: Callable[[str], None] | None = None,
+) -> ResolutionResult:
+    """Run the 3-stage Reproduce -> Patch -> Verify pipeline inside an isolated git worktree."""
+    start_time = time.monotonic()
+    trace_id = str(uuid.uuid4())
+    branch_name = f"fix/issue-{issue.issue_number}"
+    client = llm_client or AsyncLLMClient(config)
+    gh = github_client or (GitHubClient(config.GITHUB_TOKEN) if config.GITHUB_TOKEN else None)
+
+    total_tokens = 0
+    tool_calls_count = 0
+    reproduction: ReproductionResult | None = None
+    patch: PatchOutcome | None = None
+    verification: VerificationGateReport | None = None
+    pr_url: str | None = None
+
+    def _notify(msg: str) -> None:
+        if on_stage is not None:
+            on_stage(msg)
+
+    sandbox = WorktreeSandbox(
+        repo_root=config.REPO_ROOT,
+        worktree_base_dir=config.WORKTREE_BASE_DIR,
+        repo_name=issue.repo,
+        issue_number=issue.issue_number,
+        branch_name=branch_name,
+    )
+    async with sandbox as worktree_path:
+        tools = SandboxToolRegistry(
+            worktree_root=worktree_path,
+            test_timeout_seconds=config.TEST_TIMEOUT_SECONDS,
+        )
+
+        # --- Stage 1: Reproduce & Localize ---
+        _notify("Stage 1/3: Reproducing issue & writing failing test...")
+        repro_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _build_repro_system_prompt()},
+            {"role": "user", "content": _format_issue_prompt(issue)},
+        ]
+        repro_model, tokens_1, calls_1 = await _run_agent_loop(
+            llm_client=client,
+            tools=tools,
+            messages=repro_messages,
+            allowed_tools=REPRO_TOOLS,
+            max_iterations=config.MAX_REPRO_ITERATIONS,
+            stage="reproduce",
+            trace_id=trace_id,
+            response_model=ReproductionResult,
+        )
+        total_tokens += tokens_1
+        tool_calls_count += calls_1
+
+        if not isinstance(repro_model, ReproductionResult):
+            elapsed = time.monotonic() - start_time
+            if not dry_run and gh is not None:
+                await gh.post_issue_comment(
+                    issue.owner,
+                    issue.repo,
+                    issue.issue_number,
+                    _format_failure_comment(
+                        issue,
+                        "Stage 1 (Reproduce)",
+                        [
+                            "Agent did not return a valid ReproductionResult within "
+                            "iteration budget."
+                        ],
+                        trace_id,
+                    ),
+                )
+            return ResolutionResult(
+                issue_number=issue.issue_number,
+                success=False,
+                branch_name=branch_name,
+                total_tokens=total_tokens,
+                tool_calls_count=tool_calls_count,
+                elapsed_seconds=elapsed,
+            )
+
+        reproduction = repro_model
+
+        # Programmatically confirm the reproduction test exists, asserts, and fails on base
+        repro_abs = (worktree_path / reproduction.repro_test_file).resolve()
+        base_repro_rc = 0
+        if reproduction.confirmed_failing_on_base and _file_contains_assert(repro_abs):
+            base_repro_rc, _ = await tools.run_pytest_raw(reproduction.repro_test_file)
+
+        if not reproduction.confirmed_failing_on_base or base_repro_rc == 0:
+            elapsed = time.monotonic() - start_time
+            reason = (
+                "Agent did not confirm a failing reproduction test on base."
+                if not reproduction.confirmed_failing_on_base
+                else (
+                    f"Programmatic check saw `{reproduction.repro_test_file}` pass "
+                    "(or missing asserts) on base."
+                )
+            )
+            if not dry_run and gh is not None:
+                await gh.post_issue_comment(
+                    issue.owner,
+                    issue.repo,
+                    issue.issue_number,
+                    _format_failure_comment(issue, "Stage 1 (Reproduce)", [reason], trace_id),
+                )
+            return ResolutionResult(
+                issue_number=issue.issue_number,
+                success=False,
+                branch_name=branch_name,
+                reproduction=reproduction,
+                total_tokens=total_tokens,
+                tool_calls_count=tool_calls_count,
+                elapsed_seconds=elapsed,
+            )
+
+        # Lock reproduction test file against modification during Stage 2
+        repro_rel_posix = repro_abs.relative_to(worktree_path.resolve()).as_posix()
+        tools.read_only_paths.add(repro_rel_posix)
+
+        # --- Stage 2: Patch & Iterate ---
+        _notify("Stage 2/3: Patching source files & iterating with tests/ruff...")
+        patch_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _build_patch_system_prompt(reproduction)},
+            {
+                "role": "user",
+                "content": (
+                    f"{_format_issue_prompt(issue)}\n\n"
+                    f"### Confirmed Reproduction\n"
+                    f"- Root cause: {reproduction.root_cause_summary}\n"
+                    f"- Target files: {', '.join(reproduction.target_files)}\n"
+                    f"- Repro test: "
+                    f"`{reproduction.repro_test_file}::{reproduction.repro_test_name}`\n"
+                    f"- Failure excerpt:\n```\n{reproduction.failure_output_excerpt}\n```"
+                ),
+            },
+        ]
+        patch_model, tokens_2, calls_2 = await _run_agent_loop(
+            llm_client=client,
+            tools=tools,
+            messages=patch_messages,
+            allowed_tools=PATCH_TOOLS,
+            max_iterations=config.MAX_PATCH_ITERATIONS,
+            stage="patch",
+            trace_id=trace_id,
+            response_model=PatchOutcome,
+        )
+        total_tokens += tokens_2
+        tool_calls_count += calls_2
+        if isinstance(patch_model, PatchOutcome):
+            patch = patch_model
+
+        # --- Stage 3: Hard Programmatic Verification Gate ---
+        _notify("Stage 3/3: Running deterministic verification gate...")
+        verification = await verify_worktree(
+            worktree_path=worktree_path,
+            sandbox=sandbox,
+            tools=tools,
+            repro_test_file=reproduction.repro_test_file,
+            max_diff_lines=config.MAX_DIFF_LINES,
+        )
+
+        elapsed = time.monotonic() - start_time
+
+        # --- Stage 4: Push & Open PR ---
+        if verification.passed:
+            if not dry_run:
+                _notify("Verification passed! Pushing branch and opening Pull Request...")
+                commit_msg = f"fix: resolve issue #{issue.issue_number} ({issue.title[:60]})"
+                await sandbox.commit_and_push(commit_msg, branch_name=branch_name)
+                if gh is not None:
+                    base_branch = await gh.get_default_branch(issue.owner, issue.repo)
+                    effective_patch = patch or PatchOutcome(
+                        fix_summary=f"Fix issue #{issue.issue_number}",
+                        modified_files=reproduction.target_files,
+                        root_cause_explanation=reproduction.root_cause_summary,
+                        verification_notes="Passed programmatic verification gate.",
+                    )
+                    pr_body = _format_pr_body(
+                        issue,
+                        reproduction,
+                        effective_patch,
+                        verification,
+                        total_tokens=total_tokens,
+                        tool_calls_count=tool_calls_count,
+                        elapsed_seconds=elapsed,
+                        trace_id=trace_id,
+                    )
+                    pr_url = await gh.create_pull_request(
+                        owner=issue.owner,
+                        repo=issue.repo,
+                        head_branch=branch_name,
+                        base_branch=base_branch,
+                        title=f"fix: {issue.title} (#{issue.issue_number})",
+                        body=pr_body,
+                    )
+            return ResolutionResult(
+                issue_number=issue.issue_number,
+                success=True,
+                branch_name=branch_name,
+                pr_url=pr_url,
+                reproduction=reproduction,
+                patch=patch,
+                verification=verification,
+                total_tokens=total_tokens,
+                tool_calls_count=tool_calls_count,
+                elapsed_seconds=elapsed,
+            )
+
+        # Verification gate failed — do NOT push or open PR; comment transparently on issue
+        if not dry_run and gh is not None:
+            await gh.post_issue_comment(
+                issue.owner,
+                issue.repo,
+                issue.issue_number,
+                _format_failure_comment(
+                    issue,
+                    "Stage 3 (Verification Gate)",
+                    verification.failure_reasons,
+                    trace_id,
+                ),
+            )
+
+        return ResolutionResult(
+            issue_number=issue.issue_number,
+            success=False,
+            branch_name=branch_name,
+            pr_url=None,
+            reproduction=reproduction,
+            patch=patch,
+            verification=verification,
+            total_tokens=total_tokens,
+            tool_calls_count=tool_calls_count,
+            elapsed_seconds=elapsed,
+        )

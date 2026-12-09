@@ -1,0 +1,206 @@
+"""Async git worktree sandbox lifecycle and branch management."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import uuid
+from pathlib import Path
+from types import TracebackType
+
+logger = logging.getLogger(__name__)
+
+
+class SandboxError(RuntimeError):
+    """Raised when a git worktree operation fails."""
+
+
+async def run_git(cwd: Path, *args: str) -> tuple[int, str, str]:
+    """Execute a git command asynchronously without interactive prompts."""
+    env = os.environ.copy()
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *args,
+        cwd=str(cwd),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    stdout_bytes, stderr_bytes = await proc.communicate()
+    stdout = stdout_bytes.decode("utf-8", errors="replace")
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
+    return proc.returncode or 0, stdout, stderr
+
+
+class WorktreeSandbox:
+    """Async context manager that isolates issue resolution inside a temporary git worktree."""
+
+    def __init__(
+        self,
+        repo_root: Path,
+        worktree_base_dir: Path,
+        repo_name: str,
+        issue_number: int,
+        branch_name: str | None = None,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.worktree_base_dir = Path(worktree_base_dir).resolve()
+        self.repo_name = repo_name
+        self.issue_number = issue_number
+        self.branch_name = branch_name or f"fix/issue-{issue_number}"
+        self.worktree_path: Path | None = None
+        self._venv_symlinked = False
+
+    async def __aenter__(self) -> Path:
+        self.worktree_base_dir.mkdir(parents=True, exist_ok=True)
+        short_uuid = uuid.uuid4().hex[:8]
+        safe_repo = "".join(c if c.isalnum() or c in "-_" else "-" for c in self.repo_name)
+        candidate_path = (
+            self.worktree_base_dir / f"{safe_repo}-issue-{self.issue_number}-{short_uuid}"
+        )
+
+        rc, stdout, stderr = await run_git(
+            self.repo_root,
+            "worktree",
+            "add",
+            "-B",
+            self.branch_name,
+            str(candidate_path),
+            "HEAD",
+        )
+        if rc != 0:
+            raise SandboxError(
+                f"Failed to create git worktree at {candidate_path}: {stderr or stdout}"
+            )
+
+        self.worktree_path = candidate_path.resolve()
+
+        source_venv = self.repo_root / ".venv"
+        target_venv = self.worktree_path / ".venv"
+        if source_venv.exists() and not target_venv.exists():
+            os.symlink(source_venv, target_venv)
+            self._venv_symlinked = True
+
+        return self.worktree_path
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if self.worktree_path is None:
+            return
+
+        worktree = self.worktree_path
+        try:
+            target_venv = worktree / ".venv"
+            if self._venv_symlinked and target_venv.is_symlink():
+                target_venv.unlink(missing_ok=True)
+
+            rc, stdout, stderr = await run_git(
+                self.repo_root,
+                "worktree",
+                "remove",
+                "--force",
+                str(worktree),
+            )
+            if rc != 0:
+                logger.warning(
+                    "git worktree remove failed for %s: %s",
+                    worktree,
+                    stderr or stdout,
+                )
+        finally:
+            if worktree.exists():
+                shutil.rmtree(worktree, ignore_errors=True)
+            await run_git(self.repo_root, "worktree", "prune")
+            self.worktree_path = None
+            self._venv_symlinked = False
+
+    def _require_active_path(self) -> Path:
+        if self.worktree_path is None:
+            raise SandboxError("WorktreeSandbox is not active; enter the context manager first.")
+        return self.worktree_path
+
+    async def get_diff_stats(self) -> tuple[int, list[str]]:
+        """Return (total_added_plus_deleted_lines, changed_file_paths) including new files."""
+        worktree = self._require_active_path()
+        rc, stdout, stderr = await run_git(worktree, "diff", "--numstat", "HEAD")
+        if rc != 0:
+            raise SandboxError(f"git diff --numstat failed: {stderr or stdout}")
+
+        total_lines = 0
+        changed_files: list[str] = []
+        seen: set[str] = set()
+
+        for line in stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            added_str, deleted_str, rel_path = parts[0], parts[1], parts[2]
+            if rel_path == ".venv" or rel_path.startswith(".venv/"):
+                continue
+            if added_str.isdigit():
+                total_lines += int(added_str)
+            if deleted_str.isdigit():
+                total_lines += int(deleted_str)
+            if rel_path not in seen:
+                seen.add(rel_path)
+                changed_files.append(rel_path)
+
+        # Also account for untracked files created in the worktree (excluding .venv)
+        rc_u, untracked_out, _ = await run_git(
+            worktree, "ls-files", "--others", "--exclude-standard"
+        )
+        if rc_u == 0:
+            for rel_path in untracked_out.splitlines():
+                rel_path = rel_path.strip()
+                if not rel_path or rel_path == ".venv" or rel_path.startswith(".venv/"):
+                    continue
+                if rel_path not in seen:
+                    seen.add(rel_path)
+                    changed_files.append(rel_path)
+                file_path = worktree / rel_path
+                if file_path.is_file() and not file_path.is_symlink():
+                    try:
+                        content = file_path.read_text(encoding="utf-8", errors="replace")
+                        total_lines += len(content.splitlines())
+                    except OSError:
+                        pass
+
+        return total_lines, changed_files
+
+    async def commit_and_push(
+        self,
+        commit_message: str,
+        branch_name: str | None = None,
+    ) -> None:
+        """Stage all non-.venv changes, commit, and push the branch to origin."""
+        worktree = self._require_active_path()
+        target_branch = branch_name or self.branch_name
+
+        rc, stdout, stderr = await run_git(worktree, "add", "-A")
+        if rc != 0:
+            raise SandboxError(f"git add failed: {stderr or stdout}")
+
+        # Ensure a symlinked .venv is never committed
+        await run_git(worktree, "reset", "-q", "HEAD", "--", ".venv")
+
+        rc, stdout, stderr = await run_git(worktree, "commit", "-m", commit_message)
+        if rc != 0:
+            raise SandboxError(f"git commit failed: {stderr or stdout}")
+
+        rc, stdout, stderr = await run_git(
+            worktree,
+            "push",
+            "-u",
+            "origin",
+            f"HEAD:{target_branch}",
+        )
+        if rc != 0:
+            raise SandboxError(f"git push failed: {stderr or stdout}")

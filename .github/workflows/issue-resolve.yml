@@ -1,0 +1,55 @@
+name: Autonomous Issue-to-PR Resolver
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  resolve-issue:
+    if: github.event.label.name == 'agent-fix'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RESOLVER_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python and dependencies
+        run: uv sync --frozen
+
+      - name: Configure git author
+        run: |
+          git config user.name "autonomous-issue-resolver[bot]"
+          git config user.email "autonomous-issue-resolver[bot]@users.noreply.github.com"
+
+      - name: Run Autonomous Issue Resolver
+        env:
+          GITHUB_TOKEN: ${{ secrets.RESOLVER_PAT || secrets.GITHUB_TOKEN }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'auto' }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          ELENJICAL_API_KEY: ${{ secrets.ELENJICAL_API_KEY }}
+          SPARK_API_KEY: ${{ secrets.SPARK_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          ELENJICAL_API_URL: ${{ vars.ELENJICAL_API_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_STREAM: ${{ vars.LLM_STREAM || 'auto' }}
+          LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT || 'low' }}
+          REPO_ROOT: ${{ github.workspace }}
+        run: |
+          uv run python cli.py solve \
+            --owner "${{ github.repository_owner }}" \
+            --repo "${{ github.event.repository.name }}" \
+            --issue "${{ github.event.issue.number }}"
