@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from app.sandbox import WorktreeSandbox
+from app.sandbox import WorktreeSandbox, _build_auth_git_args
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -196,4 +196,128 @@ async def test_worktree_checkout_existing_pr_branch_and_push(tmp_path: Path) -> 
         text=True,
     ).stdout.strip()
     assert log_out == "fix(review): simplify return [agent-review-fix]"
+
+
+async def test_worktree_detached_fallback_when_branch_checked_out_in_repo_root(
+    tmp_path: Path,
+) -> None:
+    bare_origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+
+    repo_dir = tmp_path / "active-branch-repo"
+    _init_git_repo(repo_dir)
+    subprocess.run(
+        ["git", "remote", "add", "origin", str(bare_origin)],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "checkout", "-b", "fix/issue-55"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "push", "-u", "origin", "fix/issue-55"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    # Deliberately KEEP fix/issue-55 checked out in repo_dir!
+    sandbox = WorktreeSandbox(
+        repo_root=repo_dir,
+        worktree_base_dir=tmp_path / "worktrees",
+        repo_name="active-branch-repo",
+        issue_number=55,
+        branch_name="fix/issue-55",
+        checkout_existing_branch=True,
+    )
+    async with sandbox as wt_path:
+        (wt_path / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n")
+        await sandbox.commit_and_push("fix(review): detached push [agent-review-fix]")
+
+    log_out = subprocess.run(
+        ["git", "--git-dir", str(bare_origin), "log", "-1", "--pretty=%s", "fix/issue-55"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert log_out == "fix(review): detached push [agent-review-fix]"
+
+
+async def test_commit_and_push_excludes_venv_even_without_gitignore(tmp_path: Path) -> None:
+    bare_origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+
+    repo_dir = tmp_path / "no-gitignore-repo"
+    _init_git_repo(repo_dir)
+    subprocess.run(
+        ["git", "remote", "add", "origin", str(bare_origin)],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    # Create .venv with NO .gitignore in repo_dir
+    (repo_dir / ".venv").mkdir()
+    (repo_dir / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+
+    sandbox = WorktreeSandbox(
+        repo_root=repo_dir,
+        worktree_base_dir=tmp_path / "worktrees",
+        repo_name="no-gitignore-repo",
+        issue_number=3,
+    )
+    async with sandbox as wt_path:
+        assert (wt_path / ".venv").is_symlink()
+        (wt_path / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return int(a + b)\n")
+        await sandbox.commit_and_push("fix: issue 3")
+
+    tree_files = subprocess.run(
+        ["git", "--git-dir", str(bare_origin), "ls-tree", "-r", "--name-only", "fix/issue-3"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert "calc.py" in tree_files
+    assert ".venv" not in tree_files
+
+
+async def test_auth_git_args_resets_extraheader_and_handles_binary_diff(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "https-repo"
+    _init_git_repo(repo_dir)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/UziB26/demo.git"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    auth_args = await _build_auth_git_args(repo_dir, "ghp_secret_token")
+    assert auth_args[:2] == ["-c", "http.https://github.com/.extraheader="]
+    assert auth_args[2] == "-c"
+    assert auth_args[3].startswith("http.https://github.com/.extraheader=AUTHORIZATION: basic ")
+
+    # Non-GitHub / SSH remote should not inject extraheader
+    subprocess.run(
+        ["git", "remote", "set-url", "origin", "git@github.com:UziB26/demo.git"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    assert await _build_auth_git_args(repo_dir, "ghp_secret_token") == []
+
+    # Binary + deleted tracked file in get_diff_stats should not crash
+    sandbox = WorktreeSandbox(
+        repo_root=repo_dir,
+        worktree_base_dir=tmp_path / "worktrees",
+        repo_name="https-repo",
+        issue_number=8,
+    )
+    async with sandbox as wt_path:
+        (wt_path / "calc.py").unlink()
+        (wt_path / "icon.bin").write_bytes(b"\x00\x01\x02\xff")
+        diff_lines, changed = await sandbox.get_diff_stats()
+        assert diff_lines >= 2
+        assert "calc.py" in changed
+        assert "icon.bin" in changed
 

@@ -13,14 +13,18 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
+import cli as cli_module
 from app.config import Settings
-from app.github_client import AGENT_REVIEW_FIX_MARKER, GitHubClient
+from app.github_client import AGENT_REVIEW_FIX_MARKER, GitHubClient, GitHubClientError
 from app.llm_client import LLMResponse, ToolCall
 from app.main import app as fastapi_app
 from app.main import verify_github_signature
-from app.resolver import address_pr_review, resolve_issue
-from app.schemas import InlineReviewComment, IssueContext, PRReviewContext
+from app.resolver import address_pr_review, resolve_issue, verify_worktree
+from app.sandbox import WorktreeSandbox
+from app.schemas import InlineReviewComment, IssueContext, PRReviewContext, ResolutionResult
+from app.tools import SandboxToolRegistry
 
 PROJECT_VENV = Path(__file__).resolve().parent.parent / ".venv"
 
@@ -714,3 +718,405 @@ def test_webhook_hmac_issues_and_pull_request_review_routing(
     )
     assert ignored.status_code == 202
     assert ignored.json()["status"] == "ignored"
+
+    # pull_request_review COMMENT fallback (422) on fix/issue-* branch without agent-pr label -> 202
+    fallback_review_payload = json.dumps(
+        {
+            "action": "submitted",
+            "repository": {"name": "demo", "owner": {"login": "UziB26"}},
+            "review": {
+                "id": 101,
+                "state": "commented",
+                "body": "**Verdict:** CHANGES REQUESTED\n\nPlease guard None.",
+            },
+            "pull_request": {
+                "number": 14,
+                "title": "fix: guard none",
+                "body": "Closes #9",
+                "head": {"ref": "fix/issue-9"},
+                "base": {"ref": "main"},
+                "labels": [],
+            },
+        }
+    ).encode("utf-8")
+    fallback_resp = client.post(
+        "/webhook/github",
+        content=fallback_review_payload,
+        headers={
+            "X-GitHub-Event": "pull_request_review",
+            "X-Hub-Signature-256": _sign(fallback_review_payload),
+        },
+    )
+    assert fallback_resp.status_code == 202
+    assert fallback_resp.json()["status"] == "accepted"
+    assert fallback_resp.json()["mode"] == "review_fix"
+
+    # Unknown event ignored, malformed issues payload -> 400
+    push_resp = client.post(
+        "/webhook/github",
+        content=payload,
+        headers={"X-GitHub-Event": "push", "X-Hub-Signature-256": _sign(payload)},
+    )
+    assert push_resp.json()["status"] == "ignored"
+
+    bad_issue_payload = json.dumps(
+        {
+            "action": "labeled",
+            "label": {"name": "agent-fix"},
+            "repository": {"name": "demo", "owner": {"login": "UziB26"}},
+            "issue": {"number": 0},
+        }
+    ).encode("utf-8")
+    bad_issue_resp = client.post(
+        "/webhook/github",
+        content=bad_issue_payload,
+        headers={
+            "X-GitHub-Event": "issues",
+            "X-Hub-Signature-256": _sign(bad_issue_payload),
+        },
+    )
+    assert bad_issue_resp.status_code == 400
+
+    # Missing webhook secret returns 500
+    no_secret_settings = Settings(_env_file=None, GITHUB_WEBHOOK_SECRET="")  # type: ignore[call-arg]
+    monkeypatch.setattr("app.main.get_settings", lambda: no_secret_settings)
+    no_secret_resp = client.post(
+        "/webhook/github",
+        content=payload,
+        headers={"X-GitHub-Event": "issues", "X-Hub-Signature-256": _sign(payload)},
+    )
+    assert no_secret_resp.status_code == 500
+
+
+async def test_live_resolve_issue_pushes_branch_and_opens_agent_pr(tmp_path: Path) -> None:
+    bare_origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+    repo_dir = _create_buggy_repo(tmp_path)
+    subprocess.run(
+        ["git", "remote", "add", "origin", str(bare_origin)],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    settings = _make_settings(repo_dir, tmp_path)
+
+    patch_json = json.dumps(
+        {
+            "fix_summary": "Raise ValueError on zero divisor",
+            "modified_files": ["calc.py"],
+            "root_cause_explanation": "divide() did not guard b == 0",
+            "verification_notes": "All checks passed",
+        }
+    )
+    # Stage 2 also tries to tamper with locked repro test first (must be blocked!), then fixes calc
+    script = [
+        *_repro_stage_responses(),
+        LLMResponse(
+            tool_calls=[
+                ToolCall(
+                    id="tamper",
+                    name="apply_search_replace",
+                    arguments=json.dumps(
+                        {
+                            "file_path": "tests/test_repro_issue_7.py",
+                            "old_str": "divide(10, 0)",
+                            "new_str": "divide(10, 2)",
+                        }
+                    ),
+                ),
+                ToolCall(
+                    id="fix",
+                    name="apply_search_replace",
+                    arguments=json.dumps(
+                        {
+                            "file_path": "calc.py",
+                            "old_str": "def divide(a: float, b: float) -> float:\n    return a / b",
+                            "new_str": (
+                                "def divide(a: float, b: float) -> float:\n"
+                                "    if b == 0:\n"
+                                "        raise ValueError('Cannot divide by zero')\n"
+                                "    return a / b"
+                            ),
+                        }
+                    ),
+                ),
+            ],
+            total_tokens=95,
+        ),
+        LLMResponse(content=f"```json\n{patch_json}\n```", total_tokens=35),
+    ]
+
+    gh_mock = AsyncMock()
+    gh_mock.get_default_branch.return_value = "main"
+    gh_mock.create_pull_request.return_value = "https://github.com/acme/buggy-repo/pull/42"
+
+    result = await resolve_issue(
+        _sample_issue(),
+        settings,
+        dry_run=False,
+        llm_client=ScriptedLLMClient(script),  # type: ignore[arg-type]
+        github_client=gh_mock,
+    )
+
+    assert result.success is True
+    assert result.pr_url == "https://github.com/acme/buggy-repo/pull/42"
+    gh_mock.create_pull_request.assert_awaited_once()
+    pr_kwargs = gh_mock.create_pull_request.call_args.kwargs
+    assert pr_kwargs["labels"] == ["agent-pr"]
+    assert pr_kwargs["head_branch"] == "fix/issue-7"
+    assert "Closes #7" in pr_kwargs["body"]
+
+    # Confirm fix/issue-7 exists on bare origin and does NOT contain .venv
+    files_on_origin = subprocess.run(
+        ["git", "--git-dir", str(bare_origin), "ls-tree", "-r", "--name-only", "fix/issue-7"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert "calc.py" in files_on_origin
+    assert "tests/test_repro_issue_7.py" in files_on_origin
+    assert ".venv" not in files_on_origin
+
+
+async def test_stage1_aborts_when_repro_passes_on_base_or_escapes_jail(tmp_path: Path) -> None:
+    repo_dir = _create_buggy_repo(tmp_path)
+    settings = _make_settings(repo_dir, tmp_path)
+
+    # Case 1: Agent returns a path traversal repro_test_file -> clean abort, no unhandled error
+    escape_json = json.dumps(
+        {
+            "root_cause_summary": "hallucinated",
+            "target_files": ["calc.py"],
+            "repro_test_file": "../outside.py",
+            "repro_test_name": "test_escape",
+            "confirmed_failing_on_base": True,
+            "failure_output_excerpt": "fake",
+        }
+    )
+    gh_mock = AsyncMock()
+    res_escape = await resolve_issue(
+        _sample_issue(),
+        settings,
+        dry_run=False,
+        llm_client=ScriptedLLMClient([LLMResponse(content=escape_json, total_tokens=20)]),  # type: ignore[arg-type]
+        github_client=gh_mock,
+    )
+    assert res_escape.success is False
+    gh_mock.create_pull_request.assert_not_called()
+    gh_mock.post_issue_comment.assert_awaited_once()
+
+    # Case 2: Repro test actually PASSES on base (fails to reproduce bug) -> clean abort
+    passing_test = (
+        "from calc import divide\n\n\n"
+        "def test_passes() -> None:\n"
+        "    assert divide(4, 2) == 2.0\n"
+    )
+    passing_json = json.dumps(
+        {
+            "root_cause_summary": "wrong repro",
+            "target_files": ["calc.py"],
+            "repro_test_file": "tests/test_repro_bad.py",
+            "repro_test_name": "test_passes",
+            "confirmed_failing_on_base": True,
+            "failure_output_excerpt": "claimed fail",
+        }
+    )
+    script = [
+        LLMResponse(
+            tool_calls=[
+                ToolCall(
+                    id="c1",
+                    name="create_test_file",
+                    arguments=json.dumps(
+                        {"file_path": "tests/test_repro_bad.py", "content": passing_test}
+                    ),
+                )
+            ],
+            total_tokens=20,
+        ),
+        LLMResponse(content=passing_json, total_tokens=20),
+    ]
+    res_pass = await resolve_issue(
+        _sample_issue(),
+        settings,
+        dry_run=True,
+        llm_client=ScriptedLLMClient(script),  # type: ignore[arg-type]
+    )
+    assert res_pass.success is False
+
+
+async def test_verify_worktree_catches_gutted_test_protected_file_and_empty_diff(
+    tmp_path: Path,
+) -> None:
+    repo_dir = _create_buggy_repo(tmp_path)
+    sandbox = WorktreeSandbox(
+        repo_root=repo_dir,
+        worktree_base_dir=tmp_path / "worktrees",
+        repo_name="buggy-repo",
+        issue_number=88,
+    )
+    async with sandbox as wt_path:
+        tools = SandboxToolRegistry(wt_path, test_timeout_seconds=30)
+
+        # 1. Empty diff must fail verification
+        report_empty = await verify_worktree(
+            wt_path, sandbox, tools, repro_test_file=None, max_diff_lines=300
+        )
+        assert report_empty.passed is False
+        assert any("empty" in r.lower() for r in report_empty.failure_reasons)
+
+        # 2. Gutted reproduction test (no assert statements) + protected file edit
+        (wt_path / "tests" / "test_gutted.py").write_text(
+            "def test_gutted() -> None:\n    pass\n",
+            encoding="utf-8",
+        )
+        (wt_path / "pyproject.toml").write_text(
+            '[tool.pytest.ini_options]\npythonpath = ["."]\n# tampered\n',
+            encoding="utf-8",
+        )
+        report_bad = await verify_worktree(
+            wt_path,
+            sandbox,
+            tools,
+            repro_test_file="tests/test_gutted.py",
+            max_diff_lines=300,
+        )
+        assert report_bad.passed is False
+        assert report_bad.repro_test_passed is False
+        assert report_bad.protected_files_untouched is False
+        assert any("assert" in r for r in report_bad.failure_reasons)
+        assert any("Protected files" in r for r in report_bad.failure_reasons)
+
+
+async def test_github_client_crud_and_error_handling() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/repos/acme/app":
+            return httpx.Response(200, json={"default_branch": "develop"})
+        if request.method == "GET" and request.url.path == "/repos/acme/fail":
+            return httpx.Response(404, text="not found")
+        if request.method == "GET" and request.url.path == "/repos/acme/app/issues/5":
+            return httpx.Response(
+                200,
+                json={"title": "Bug", "body": "Details", "labels": [{"name": "agent-fix"}]},
+            )
+        if request.method == "GET" and request.url.path == "/repos/acme/app/issues/5/comments":
+            return httpx.Response(
+                200,
+                json=[{"user": {"login": "alice"}, "body": "Repro steps here"}],
+            )
+        if request.method == "POST" and request.url.path == "/repos/acme/app/pulls":
+            return httpx.Response(
+                201,
+                json={"number": 10, "html_url": "https://github.com/acme/app/pull/10"},
+            )
+        if request.method == "POST" and request.url.path == "/repos/acme/app/issues/10/labels":
+            return httpx.Response(403, text="forbidden label")
+        if (
+            request.method == "POST"
+            and request.url.path == "/repos/acme/app/pulls/10/comments/99/replies"
+        ):
+            return httpx.Response(201, json={"html_url": "https://github.com/acme/app/pull/10#r1"})
+        return httpx.Response(500, text="server boom")
+
+    gh = GitHubClient("tok", transport=httpx.MockTransport(_handler))
+    assert await gh.get_default_branch("acme", "app") == "develop"
+    assert await gh.get_default_branch("acme", "fail") == "main"
+
+    issue = await gh.fetch_issue("acme", "app", 5)
+    assert issue.title == "Bug"
+    assert issue.labels == ["agent-fix"]
+    assert "@alice: Repro steps here" in issue.comments
+
+    # create_pull_request succeeds gracefully even if optional add_labels fails (403)
+    pr_url = await gh.create_pull_request(
+        "acme", "app", "fix/issue-5", "develop", "fix", "body", labels=["agent-pr"]
+    )
+    assert pr_url == "https://github.com/acme/app/pull/10"
+
+    reply_url = await gh.reply_to_review_comment("acme", "app", 10, 99, "Fixed!")
+    assert reply_url.endswith("#r1")
+
+    with pytest.raises(GitHubClientError, match="HTTP 500"):
+        await gh.post_issue_comment("acme", "app", 5, "boom")
+
+
+def test_cli_remote_detection_and_typer_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "cli-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+
+    # No remote -> BadParameter
+    with pytest.raises(Exception, match="Could not detect"):
+        cli_module.detect_github_remote(repo)
+
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/UziB26/my-repo.git"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    assert cli_module.detect_github_remote(repo) == ("UziB26", "my-repo")
+
+    subprocess.run(
+        ["git", "remote", "set-url", "origin", "git@github.com:UziB26/my-repo.git"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    assert cli_module.detect_github_remote(repo) == ("UziB26", "my-repo")
+
+    # Smoke-test CLI commands via CliRunner (both pass exit 0 and fail exit 1)
+    runner = CliRunner()
+    ok_res = ResolutionResult(
+        mode="review_fix",
+        target_number=19,
+        success=True,
+        branch_name="fix/issue-7",
+        pr_url="https://github.com/UziB26/my-repo/pull/19",
+        total_tokens=120,
+        tool_calls_count=2,
+        elapsed_seconds=1.5,
+    )
+    fail_res = ResolutionResult(
+        mode="issue_solve",
+        target_number=0,
+        success=False,
+        branch_name="fix/issue-0",
+    )
+
+    monkeypatch.setattr(
+        "cli.GitHubClient.fetch_pr_review_context",
+        AsyncMock(
+            return_value=PRReviewContext(
+                owner="UziB26",
+                repo="my-repo",
+                pr_number=19,
+                head_branch="fix/issue-7",
+                base_branch="main",
+                pr_title="fix",
+                pr_body="",
+                review_id=1,
+                review_state="changes_requested",
+                review_summary="",
+            )
+        ),
+    )
+    monkeypatch.setattr("cli.address_pr_review", AsyncMock(return_value=ok_res))
+    monkeypatch.setattr("cli.resolve_issue", AsyncMock(return_value=fail_res))
+
+    res_review = runner.invoke(
+        cli_module.cli,
+        ["address-review", "--owner", "UziB26", "--repo", "my-repo", "--pr", "19", "--dry-run"],
+    )
+    assert res_review.exit_code == 0
+    assert "PASSED" in res_review.stdout
+
+    res_local = runner.invoke(
+        cli_module.cli,
+        ["local-bug", "--title", "Test bug", "--description", "Breaks on 0"],
+    )
+    assert res_local.exit_code == 1
+    assert "FAILED / BLOCKED" in res_local.stdout

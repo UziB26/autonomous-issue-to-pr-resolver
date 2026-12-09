@@ -136,3 +136,78 @@ async def test_read_list_and_search(tmp_path: Path) -> None:
     search_out = await registry.search_symbol("def dup", file_glob="*.py")
     assert "math_ops.py" in search_out
     assert "def dup" in search_out
+
+    # Regex query and missing query
+    regex_out = await registry.search_symbol(r"def (inc|dup)", file_glob="*.py")
+    assert "def inc" in regex_out
+    assert "def dup" in regex_out
+    assert "No matches found" in await registry.search_symbol("nonexistent_symbol_xyz")
+
+
+async def test_symlink_escape_readonly_lock_and_dot_git_protection(tmp_path: Path) -> None:
+    wt = _setup_worktree(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("sensitive", encoding="utf-8")
+    (wt / "escape_link.txt").symlink_to(outside)
+    (wt / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (wt / ".env.local").write_text("KEY=1\n", encoding="utf-8")
+    (wt / "tests").mkdir()
+    (wt / "tests" / "test_repro.py").write_text("def test_r():\n    assert False\n")
+
+    registry = SandboxToolRegistry(wt, read_only_paths={"tests/test_repro.py"})
+
+    # Symlink escaping worktree_root must raise PermissionError
+    with pytest.raises(PermissionError):
+        await registry.read_file_lines("escape_link.txt", 1, 5)
+
+    # Additional protected paths
+    for protected in ("uv.lock", ".env.local", ".git/config"):
+        with pytest.raises(PermissionError, match="protected path"):
+            await registry.apply_search_replace(protected, "x", "y")
+
+    # Path traversal and .env inside create_test_file
+    with pytest.raises(PermissionError):
+        await registry.create_test_file("tests/../../evil.py", "assert True\n")
+    with pytest.raises(PermissionError, match="protected path"):
+        await registry.create_test_file("tests/.env.py", "assert True\n")
+
+    # Locked reproduction test cannot be modified or overwritten in Stage 2
+    with pytest.raises(PermissionError, match="locked"):
+        await registry.apply_search_replace("tests/test_repro.py", "assert False", "assert True")
+    with pytest.raises(PermissionError, match="locked"):
+        await registry.create_test_file("tests/test_repro.py", "def test_r():\n    assert True\n")
+
+
+async def test_read_line_cap_dispatch_errors_and_pytest_timeout(tmp_path: Path) -> None:
+    wt = _setup_worktree(tmp_path)
+    big_file = wt / "src" / "big.py"
+    big_file.write_text("\n".join(f"x_{i} = {i}" for i in range(1, 251)), encoding="utf-8")
+
+    # Symlink project .venv so uv run --no-sync pytest executes offline cleanly
+    project_venv = Path(__file__).resolve().parent.parent / ".venv"
+    if project_venv.exists():
+        (wt / ".venv").symlink_to(project_venv)
+    (wt / "tests").mkdir()
+    (wt / "tests" / "test_slow.py").write_text(
+        "import time\n\n\ndef test_hang() -> None:\n    time.sleep(5)\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    registry = SandboxToolRegistry(wt, test_timeout_seconds=1)
+
+    capped = await registry.read_file_lines("src/big.py", 1, 250)
+    assert "[capped to 180 lines]" in capped
+    assert " 180 | x_180 = 180" in capped
+    assert " 181 |" not in capped
+
+    past_eof = await registry.read_file_lines("src/big.py", 999, 1000)
+    assert "has only 250 lines" in past_eof
+
+    # Dispatch error handling
+    assert "Unknown tool" in await registry.dispatch("no_such_tool", {})
+    assert "ERROR (TypeError):" in await registry.dispatch("read_file_lines", {"bad_arg": 1})
+
+    # Real subprocess timeout returns 124 and kills hanging pytest cleanly
+    rc, output = await registry.run_pytest_raw("tests/test_slow.py")
+    assert rc == 124
+    assert "timed out" in output

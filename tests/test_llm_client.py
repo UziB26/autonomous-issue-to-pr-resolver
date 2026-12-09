@@ -6,9 +6,17 @@ from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+from openai import BadRequestError, InternalServerError, RateLimitError
 
-from app.config import SPARK_DEFAULT_BASE_URL, SPARK_DEFAULT_MODEL, Settings
+from app.config import (
+    GEMINI_DEFAULT_BASE_URL,
+    GROQ_DEFAULT_BASE_URL,
+    SPARK_DEFAULT_BASE_URL,
+    SPARK_DEFAULT_MODEL,
+    Settings,
+)
 from app.llm_client import (
     AsyncLLMClient,
     LLMResponse,
@@ -234,3 +242,175 @@ def test_retry_after_and_reasoning_content_serialization() -> None:
     msg = resp.to_assistant_message()
     assert msg["reasoning_content"] == "Need to inspect line 42 first."
     assert msg["tool_calls"][0]["id"] == "call_1"
+
+
+def test_config_whitespace_provider_defaults_and_stream_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "LLM_PROVIDER",
+        "LLM_API_KEY",
+        "ELENJICAL_API_KEY",
+        "SPARK_API_KEY",
+        "LLM_BASE_URL",
+        "ELENJICAL_API_URL",
+        "LLM_MODEL",
+        "LLM_STREAM",
+        "GITHUB_TOKEN",
+        "RESOLVER_GITHUB_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Whitespace around ej_ key still detects Spark; explicit LLM_STREAM="false" overrides
+    s_spark = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        LLM_API_KEY="  ej_trimmed_key  ",
+        LLM_STREAM="false",
+        GITHUB_TOKEN="gh_fallback",
+    )
+    assert s_spark.resolved_provider == "spark"
+    assert s_spark.LLM_API_KEY == "ej_trimmed_key"
+    assert s_spark.use_streaming is False
+    assert s_spark.effective_github_token == "gh_fallback"
+
+    s_gemini = Settings(_env_file=None, LLM_PROVIDER="gemini", LLM_API_KEY="AIza123")  # type: ignore[call-arg]
+    assert s_gemini.LLM_BASE_URL == GEMINI_DEFAULT_BASE_URL
+    assert s_gemini.use_streaming is False
+
+    s_groq = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        LLM_PROVIDER="groq",
+        LLM_API_KEY="gsk_123",
+        LLM_STREAM="true",
+    )
+    assert s_groq.LLM_BASE_URL == GROQ_DEFAULT_BASE_URL
+    assert s_groq.use_streaming is True
+
+
+def test_extract_json_ignores_trailing_python_fence_with_list_literal() -> None:
+    model_output = (
+        "Here is my structured summary:\n"
+        "```json\n"
+        '{"fix_summary": "Guarded edge case", "modified_files": ["a.py"], '
+        '"root_cause_explanation": "None check", "verification_notes": "All pass"}\n'
+        "```\n"
+        "For reference, the sample inputs tested were:\n"
+        "```python\n"
+        "inputs = [1, 2, 3]\n"
+        "```\n"
+    )
+    extracted = extract_json_payload(model_output)
+    parsed = PatchOutcome.model_validate_json(extracted)
+    assert parsed.fix_summary == "Guarded edge case"
+
+    # Raw text without fences containing prose braces and nested JSON object
+    raw_prose = 'Checked {config} then produced {"a": {"b": [1, 2]}, "ok": true} done.'
+    assert extract_json_payload(raw_prose) == '{"a": {"b": [1, 2]}, "ok": true}'
+
+
+async def test_backoff_retries_429_and_500_but_not_400() -> None:
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        LLM_PROVIDER="spark",
+        LLM_API_KEY="ej_test",
+        LLM_STREAM="false",
+    )
+    req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+    attempts = 0
+    seen_headers: list[dict[str, str]] = []
+
+    async def _create(**kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        seen_headers.append(kwargs.get("extra_headers", {}))
+        if attempts == 1:
+            raise RateLimitError(
+                "rate limited",
+                response=httpx.Response(429, request=req, headers={"Retry-After": "0"}),
+                body=None,
+            )
+        if attempts == 2:
+            raise InternalServerError(
+                "gateway 502",
+                response=httpx.Response(502, request=req),
+                body=None,
+            )
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="ok", tool_calls=None),
+                    finish_reason="stop",
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+
+    fake_openai = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+    client = AsyncLLMClient(settings, client=fake_openai, max_retries=3, base_backoff=0.0)  # type: ignore[arg-type]
+    resp = await client.chat_completion(
+        [{"role": "user", "content": "hi"}],
+        stage="reproduce",
+        trace_id="trace-xyz",
+    )
+    assert attempts == 3
+    assert resp.content == "ok"
+    assert resp.total_tokens == 15
+    assert seen_headers[0]["X-Elenjical-Trace"] == "trace-xyz"
+    assert seen_headers[0]["X-Elenjical-Prompt"] == "issue-resolver:reproduce"
+
+    # HTTP 400 BadRequestError must NOT be retried
+    bad_attempts = 0
+
+    async def _bad_create(**kwargs: Any) -> Any:
+        nonlocal bad_attempts
+        bad_attempts += 1
+        raise BadRequestError(
+            "invalid model",
+            response=httpx.Response(400, request=req),
+            body=None,
+        )
+
+    bad_openai = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_bad_create))
+    )
+    bad_client = AsyncLLMClient(settings, client=bad_openai, max_retries=3, base_backoff=0.0)  # type: ignore[arg-type]
+    with pytest.raises(BadRequestError):
+        await bad_client.chat_completion(
+            [{"role": "user", "content": "hi"}],
+            stage="patch",
+            trace_id="trace-bad",
+        )
+    assert bad_attempts == 1
+
+
+async def test_streaming_fallback_when_stream_options_rejected() -> None:
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        LLM_PROVIDER="spark",
+        LLM_API_KEY="ej_test",
+        LLM_STREAM="true",
+    )
+    req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+    calls: list[dict[str, Any]] = []
+
+    async def _create(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        if "stream_options" in kwargs:
+            raise BadRequestError(
+                "Unknown parameter: stream_options",
+                response=httpx.Response(400, request=req),
+                body=None,
+            )
+        return _async_iter([_make_chunk(content="streamed-ok", finish_reason="stop")])
+
+    fake_openai = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+    client = AsyncLLMClient(settings, client=fake_openai, max_retries=0, base_backoff=0.0)  # type: ignore[arg-type]
+    resp = await client.chat_completion(
+        [{"role": "user", "content": "hi"}],
+        stage="patch",
+        trace_id="trace-stream",
+    )
+    assert resp.content == "streamed-ok"
+    assert len(calls) == 2
+    assert "stream_options" in calls[0]
+    assert "stream_options" not in calls[1]

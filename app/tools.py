@@ -6,6 +6,7 @@ import ast
 import asyncio
 import fnmatch
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Awaitable, Callable
@@ -115,6 +116,7 @@ class SandboxToolRegistry:
     ) -> tuple[int, str]:
         env = os.environ.copy()
         env.setdefault("GIT_TERMINAL_PROMPT", "0")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         venv_dir = self.worktree_root / ".venv"
         if venv_dir.exists():
             env["VIRTUAL_ENV"] = str(venv_dir)
@@ -165,7 +167,12 @@ class SandboxToolRegistry:
                 return f"No matches found for {query!r}."
             return _truncate_output("\n".join(lines))
 
-        # Portable fallback when ripgrep is not installed
+        # Portable fallback when ripgrep is not installed (supports regex or literal queries)
+        try:
+            pattern = re.compile(query)
+        except re.error:
+            pattern = re.compile(re.escape(query))
+
         files_text = await self.list_files(".")
         matches: list[str] = []
         for rel in files_text.splitlines():
@@ -184,7 +191,7 @@ class SandboxToolRegistry:
             except (PermissionError, OSError):
                 continue
             for idx, line in enumerate(content.splitlines(), start=1):
-                if query in line:
+                if pattern.search(line):
                     matches.append(f"{rel}:{idx}:{line}")
                     if len(matches) >= MAX_SEARCH_MATCHES:
                         return _truncate_output("\n".join(matches))
@@ -236,8 +243,12 @@ class SandboxToolRegistry:
         if rc_others == 0:
             files.update(line.strip() for line in others_out.splitlines() if line.strip())
 
+        ignored_parts = {".venv", ".pytest_cache", ".ruff_cache", "__pycache__"}
         filtered = sorted(
-            f for f in files if f != ".venv" and not f.startswith(".venv/")
+            f
+            for f in files
+            if not any(part in ignored_parts for part in Path(f).parts)
+            and not f.endswith((".pyc", ".pyo"))
         )
         return "\n".join(filtered) if filtered else "(no files found)"
 
@@ -295,13 +306,21 @@ class SandboxToolRegistry:
     def _uv_exec_prefix(self) -> list[str]:
         venv_dir = self.worktree_root / ".venv"
         if venv_dir.exists():
-            return ["uv", "run", "--no-sync"]
+            return ["uv", "run", "--no-project"]
         return ["uv", "run"]
 
     async def run_pytest_raw(self, test_target: str = "tests/") -> tuple[int, str]:
         """Run pytest inside the worktree and return (exit_code, truncated_output)."""
         safe_target = self._validate_target_path(test_target)
-        cmd = [*self._uv_exec_prefix(), "pytest", safe_target, "-q", "--tb=short"]
+        cmd = [
+            *self._uv_exec_prefix(),
+            "pytest",
+            safe_target,
+            "-q",
+            "--tb=short",
+            "-p",
+            "no:cacheprovider",
+        ]
         rc, output = await self._run_subprocess(cmd, timeout=self.test_timeout_seconds)
         return rc, _truncate_output(output)
 
@@ -313,7 +332,7 @@ class SandboxToolRegistry:
     async def run_ruff_raw(self, target: str = ".") -> tuple[int, str]:
         """Run ruff check inside the worktree and return (exit_code, truncated_output)."""
         safe_target = self._validate_target_path(target)
-        cmd = [*self._uv_exec_prefix(), "ruff", "check", safe_target]
+        cmd = [*self._uv_exec_prefix(), "ruff", "check", "--no-cache", safe_target]
         rc, output = await self._run_subprocess(cmd, timeout=self.test_timeout_seconds)
         return rc, _truncate_output(output)
 

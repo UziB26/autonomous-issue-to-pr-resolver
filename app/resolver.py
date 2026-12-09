@@ -207,6 +207,16 @@ async def _run_agent_loop(
                         "content": result_text,
                     }
                 )
+            if iteration == max_iterations - 2:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "You have reached the maximum number of tool calls. "
+                            "Now return ONLY the final ```json block matching the schema."
+                        ),
+                    }
+                )
             continue
 
         final_content = response.content
@@ -244,22 +254,28 @@ async def verify_worktree(
 
     # 1 & 2. Reproduction test AST check + execution (required for issue_solve mode)
     if repro_test_file is not None:
-        repro_path = (worktree_path / repro_test_file).resolve()
-        repro_has_asserts = _file_contains_assert(repro_path)
-        if not repro_has_asserts:
-            failure_reasons.append(
-                f"Reproduction test `{repro_test_file}` is missing, invalid Python, "
-                "or contains no `assert` statements."
-            )
+        try:
+            repro_path = tools.resolve_jailed_path(repro_test_file)
+        except PermissionError as exc:
+            repro_has_asserts = False
             repro_test_passed = False
+            failure_reasons.append(f"Invalid reproduction test path: {exc}")
         else:
-            repro_rc, repro_out = await tools.run_pytest_raw(repro_test_file)
-            repro_test_passed = repro_rc == 0
-            if not repro_test_passed:
+            repro_has_asserts = _file_contains_assert(repro_path)
+            if not repro_has_asserts:
                 failure_reasons.append(
-                    f"Reproduction test `{repro_test_file}` failed (exit_code={repro_rc}): "
-                    f"{repro_out.splitlines()[-1] if repro_out.strip() else 'no output'}"
+                    f"Reproduction test `{repro_test_file}` is missing, invalid Python, "
+                    "or contains no `assert` statements."
                 )
+                repro_test_passed = False
+            else:
+                repro_rc, repro_out = await tools.run_pytest_raw(repro_test_file)
+                repro_test_passed = repro_rc == 0
+                if not repro_test_passed:
+                    failure_reasons.append(
+                        f"Reproduction test `{repro_test_file}` failed (exit_code={repro_rc}): "
+                        f"{repro_out.splitlines()[-1] if repro_out.strip() else 'no output'}"
+                    )
     else:
         repro_has_asserts = True
         repro_test_passed = True
@@ -489,13 +505,18 @@ async def resolve_issue(
 
         reproduction = repro_model
 
-        # Programmatically confirm the reproduction test exists, asserts, and fails on base
-        repro_abs = (worktree_path / reproduction.repro_test_file).resolve()
+        # Programmatically confirm the reproduction test exists, is jailed, asserts, and fails
         base_repro_rc = 0
-        if reproduction.confirmed_failing_on_base and _file_contains_assert(repro_abs):
-            base_repro_rc, _ = await tools.run_pytest_raw(reproduction.repro_test_file)
+        repro_abs: Path | None = None
+        if reproduction.confirmed_failing_on_base:
+            try:
+                repro_abs = tools.resolve_jailed_path(reproduction.repro_test_file)
+            except PermissionError:
+                repro_abs = None
+            if repro_abs is not None and _file_contains_assert(repro_abs):
+                base_repro_rc, _ = await tools.run_pytest_raw(reproduction.repro_test_file)
 
-        if not reproduction.confirmed_failing_on_base or base_repro_rc == 0:
+        if not reproduction.confirmed_failing_on_base or repro_abs is None or base_repro_rc == 0:
             elapsed = time.monotonic() - start_time
             reason = (
                 "Agent did not confirm a failing reproduction test on base."

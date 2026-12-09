@@ -30,7 +30,10 @@ T = TypeVar("T", bound=BaseModel)
 PROMPT_VERSION = "1.0.0"
 CLIENT_NAME = "issue-resolver"
 
-_FENCED_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_FENCED_BLOCK_RE = re.compile(
+    r"^[ \t]*```([a-zA-Z0-9_-]*)[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*$",
+    re.DOTALL | re.MULTILINE,
+)
 
 
 class ToolCall(BaseModel):
@@ -76,11 +79,12 @@ class LLMResponse(BaseModel):
 
 
 def _extract_last_top_level_json(text: str) -> str | None:
-    """Scan text forward using JSONDecoder.raw_decode and return the last top-level JSON value."""
+    """Scan text forward using JSONDecoder.raw_decode and return the last top-level JSON object."""
     decoder = json.JSONDecoder()
     pos = 0
     length = len(text)
-    last_json: str | None = None
+    last_obj: str | None = None
+    last_any: str | None = None
 
     while pos < length:
         next_obj = text.find("{", pos)
@@ -90,13 +94,16 @@ def _extract_last_top_level_json(text: str) -> str | None:
             break
         start = min(candidates)
         try:
-            _, end = decoder.raw_decode(text, start)
-            last_json = text[start:end]
+            decoded, end = decoder.raw_decode(text, start)
+            snippet = text[start:end]
+            last_any = snippet
+            if isinstance(decoded, dict):
+                last_obj = snippet
             pos = end
         except json.JSONDecodeError:
             pos = start + 1
 
-    return last_json
+    return last_obj if last_obj is not None else last_any
 
 
 def extract_json_payload(text: str) -> str:
@@ -104,9 +111,11 @@ def extract_json_payload(text: str) -> str:
     if not text or not text.strip():
         raise ValueError("Empty response text; no JSON payload found.")
 
-    # 1. Reverse scan fenced markdown blocks so the final JSON block wins
+    # 1. Reverse scan fenced markdown blocks (only ```json or untagged ``` blocks)
     fenced_blocks = _FENCED_BLOCK_RE.findall(text)
-    for block in reversed(fenced_blocks):
+    for lang, block in reversed(fenced_blocks):
+        if lang.strip().lower() not in {"", "json"}:
+            continue
         extracted = _extract_last_top_level_json(block.strip())
         if extracted is not None:
             return extracted

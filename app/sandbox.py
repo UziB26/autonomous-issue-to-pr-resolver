@@ -13,6 +13,15 @@ from types import TracebackType
 
 logger = logging.getLogger(__name__)
 
+_TRANSIENT_ARTIFACT_PARTS = frozenset({".venv", ".pytest_cache", ".ruff_cache", "__pycache__"})
+
+
+def _is_transient_artifact(rel_path: str) -> bool:
+    parts = Path(rel_path).parts
+    if any(part in _TRANSIENT_ARTIFACT_PARTS for part in parts):
+        return True
+    return rel_path.endswith((".pyc", ".pyo"))
+
 
 class SandboxError(RuntimeError):
     """Raised when a git worktree operation fails."""
@@ -46,7 +55,13 @@ async def _build_auth_git_args(cwd: Path, token: str) -> list[str]:
         return []
     raw_creds = f"x-access-token:{token}".encode()
     encoded = base64.b64encode(raw_creds).decode("ascii")
-    return ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {encoded}"]
+    # Reset any existing extraheader (e.g. from actions/checkout) before setting ours
+    return [
+        "-c",
+        "http.https://github.com/.extraheader=",
+        "-c",
+        f"http.https://github.com/.extraheader=AUTHORIZATION: basic {encoded}",
+    ]
 
 
 class WorktreeSandbox:
@@ -105,18 +120,29 @@ class WorktreeSandbox:
                 str(candidate_path),
                 f"origin/{self.branch_name}",
             )
+            if rc != 0 and "already used by worktree" in (stderr or stdout).lower():
+                # Fallback to detached HEAD if branch_name is currently checked out in repo_root
+                rc, stdout, stderr = await run_git(
+                    self.repo_root,
+                    "worktree",
+                    "add",
+                    "--detach",
+                    str(candidate_path),
+                    f"origin/{self.branch_name}",
+                )
+            elif rc == 0:
+                await run_git(
+                    candidate_path,
+                    "branch",
+                    "--set-upstream-to",
+                    f"origin/{self.branch_name}",
+                    self.branch_name,
+                )
             if rc != 0:
                 raise SandboxError(
                     f"Failed to checkout existing PR branch {self.branch_name} "
                     f"at {candidate_path}: {stderr or stdout}"
                 )
-            await run_git(
-                candidate_path,
-                "branch",
-                "--set-upstream-to",
-                f"origin/{self.branch_name}",
-                self.branch_name,
-            )
         else:
             rc, stdout, stderr = await run_git(
                 self.repo_root,
@@ -127,6 +153,15 @@ class WorktreeSandbox:
                 str(candidate_path),
                 "HEAD",
             )
+            if rc != 0 and "already used by worktree" in (stderr or stdout).lower():
+                rc, stdout, stderr = await run_git(
+                    self.repo_root,
+                    "worktree",
+                    "add",
+                    "--detach",
+                    str(candidate_path),
+                    "HEAD",
+                )
             if rc != 0:
                 raise SandboxError(
                     f"Failed to create git worktree at {candidate_path}: {stderr or stdout}"
@@ -198,7 +233,7 @@ class WorktreeSandbox:
             if len(parts) < 3:
                 continue
             added_str, deleted_str, rel_path = parts[0], parts[1], parts[2]
-            if rel_path == ".venv" or rel_path.startswith(".venv/"):
+            if _is_transient_artifact(rel_path):
                 continue
             if added_str.isdigit():
                 total_lines += int(added_str)
@@ -215,7 +250,7 @@ class WorktreeSandbox:
         if rc_u == 0:
             for rel_path in untracked_out.splitlines():
                 rel_path = rel_path.strip()
-                if not rel_path or rel_path == ".venv" or rel_path.startswith(".venv/"):
+                if not rel_path or _is_transient_artifact(rel_path):
                     continue
                 if rel_path not in seen:
                     seen.add(rel_path)
@@ -244,8 +279,27 @@ class WorktreeSandbox:
         if rc != 0:
             raise SandboxError(f"git add failed: {stderr or stdout}")
 
-        # Ensure a symlinked .venv is never committed
-        await run_git(worktree, "reset", "-q", "HEAD", "--", ".venv")
+        # Ensure symlinked .venv and transient tool caches are never committed
+        await run_git(
+            worktree,
+            "reset",
+            "-q",
+            "HEAD",
+            "--",
+            ".venv",
+            ".pytest_cache",
+            ".ruff_cache",
+        )
+        # Also unstage any nested __pycache__ or *.pyc files if repo lacks .gitignore
+        rc_s, staged_out, _ = await run_git(worktree, "diff", "--cached", "--name-only")
+        if rc_s == 0:
+            bad_staged = [
+                p.strip()
+                for p in staged_out.splitlines()
+                if p.strip() and _is_transient_artifact(p.strip())
+            ]
+            if bad_staged:
+                await run_git(worktree, "reset", "-q", "HEAD", "--", *bad_staged)
 
         rc, stdout, stderr = await run_git(worktree, "commit", "-m", commit_message)
         if rc != 0:
@@ -259,7 +313,7 @@ class WorktreeSandbox:
             "push",
             "-u",
             "origin",
-            f"HEAD:{target_branch}",
+            f"HEAD:refs/heads/{target_branch}",
         )
         if rc != 0:
             raise SandboxError(f"git push failed: {stderr or stdout}")

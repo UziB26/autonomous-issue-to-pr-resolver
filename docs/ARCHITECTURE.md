@@ -47,8 +47,10 @@ When [`Autonomous_PR_Auditor`](https://github.com/UziB26/Autonomous_PR_Auditor) 
 
 ### Dual-Mode `WorktreeSandbox` (`app/sandbox.py`)
 
-- Isolates every run in `<WORKTREE_BASE_DIR>/<repo>-<issue|pr>-<num>-<uuid>` and symlinks `REPO_ROOT/.venv` for instant offline `uv run --no-sync`.
-- Passes `push_token` via an ephemeral per-command `git -c http.https://github.com/.extraheader=...` header for HTTPS GitHub remotes—tokens are never written to `.git/config` or remote URLs.
+- Isolates every run in `<WORKTREE_BASE_DIR>/<repo>-<issue|pr>-<num>-<uuid>` and symlinks `REPO_ROOT/.venv` for instant offline execution (`uv run --no-project`, avoiding parse failures on non-uv target `pyproject.toml` files).
+- Falls back to `--detach` worktree creation automatically if `branch_name` is already checked out in `REPO_ROOT`, and pushes explicitly via `HEAD:refs/heads/<target_branch>`.
+- Resets any inherited `http.https://github.com/.extraheader` (e.g. from `actions/checkout@v4`) before injecting `push_token` via an ephemeral per-command git `-c` header—tokens are never written to `.git/config` or remote URLs.
+- Excludes `.venv`, `.pytest_cache`, `.ruff_cache`, `__pycache__`, and `*.pyc` from `get_diff_stats()` and `commit_and_push()`, and runs `pytest -p no:cacheprovider`, `ruff check --no-cache`, and `PYTHONDONTWRITEBYTECODE=1` so tool caches never pollute target repositories.
 - Always unlinks `.venv` and runs `git worktree remove --force` + `git worktree prune` in `__aexit__`, even on exceptions.
 
 ### Path-Jailed Tools (`app/tools.py`)
@@ -68,7 +70,7 @@ When [`Autonomous_PR_Auditor`](https://github.com/UziB26/Autonomous_PR_Auditor) 
 
 - Wraps `AsyncOpenAI(..., max_retries=0)` with custom jittered exponential backoff honoring `Retry-After` headers on `429`, `5xx`, connection, and timeout errors (aligned with `Autonomous_PR_Auditor`).
 - Reassembles multi-chunk SSE `delta.tool_calls` (by index), `delta.content`, `reasoning_content` (preserved in multi-turn assistant messages), and `usage`.
-- Extracts structured JSON via reverse fenced-block scanning + `json.JSONDecoder().raw_decode` with 1 automatic format-repair retry.
+- Extracts structured JSON via line-anchored reverse fenced-block scanning (matching only ```` ```json ```` or untagged ```` ``` ```` blocks so trailing ```` ```python ```` snippets cannot hijack parsing) + `json.JSONDecoder().raw_decode` with 1 automatic format-repair retry.
 
 ---
 

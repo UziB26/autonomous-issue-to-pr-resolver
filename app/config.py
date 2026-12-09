@@ -70,6 +70,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _resolve_provider_defaults(self) -> Settings:
+        self.LLM_API_KEY = self.LLM_API_KEY.strip()
+        self.ELENJICAL_API_KEY = self.ELENJICAL_API_KEY.strip()
+        self.SPARK_API_KEY = self.SPARK_API_KEY.strip()
+        self.LLM_BASE_URL = self.LLM_BASE_URL.strip()
+        self.ELENJICAL_API_URL = self.ELENJICAL_API_URL.strip()
+        self.LLM_MODEL = self.LLM_MODEL.strip()
+
         if not self.LLM_API_KEY:
             self.LLM_API_KEY = self.ELENJICAL_API_KEY or self.SPARK_API_KEY
 
