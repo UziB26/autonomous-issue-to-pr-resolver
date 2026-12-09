@@ -252,6 +252,22 @@ def compute_retry_delay(exc: Exception, attempt: int, base_backoff: float) -> fl
     return min(base_backoff * (2**attempt) * jitter, 60.0)
 
 
+def _build_field_template(response_model: type[BaseModel]) -> str:
+    """Render a concrete JSON field template (avoids raw JSON Schema echo on 35B models)."""
+    template: dict[str, Any] = {}
+    for field_name, field_info in response_model.model_fields.items():
+        ann = str(field_info.annotation)
+        if "bool" in ann:
+            template[field_name] = True
+        elif "list[" in ann:
+            template[field_name] = ["..."]
+        elif "int" in ann:
+            template[field_name] = 0
+        else:
+            template[field_name] = "<string>"
+    return json.dumps(template, indent=2)
+
+
 class AsyncLLMClient:
     """Async OpenAI-compatible client with SSE streaming, Spark headers, and custom backoff."""
 
@@ -314,6 +330,7 @@ class AsyncLLMClient:
         trace_id: str,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
         stream: bool | None = None,
     ) -> LLMResponse:
         """Send a chat completion request with Spark headers, SSE streaming, and retries."""
@@ -331,6 +348,8 @@ class AsyncLLMClient:
             kwargs["tools"] = tools
             if tool_choice is not None:
                 kwargs["tool_choice"] = tool_choice
+        elif response_format is not None:
+            kwargs["response_format"] = response_format
         if self.settings.LLM_REASONING_EFFORT:
             kwargs["extra_body"] = {"reasoning_effort": self.settings.LLM_REASONING_EFFORT}
 
@@ -338,21 +357,34 @@ class AsyncLLMClient:
             kwargs["stream_options"] = {"include_usage": True}
 
             async def _invoke_stream() -> LLMResponse:
-                try:
-                    raw_stream = await self._client.chat.completions.create(**kwargs)
-                except BadRequestError as exc:
-                    if "stream_options" in str(exc).lower():
-                        fallback_kwargs = dict(kwargs)
-                        fallback_kwargs.pop("stream_options", None)
-                        raw_stream = await self._client.chat.completions.create(**fallback_kwargs)
-                    else:
+                active_kwargs = dict(kwargs)
+                for _ in range(3):
+                    try:
+                        raw_stream = await self._client.chat.completions.create(**active_kwargs)
+                        return await reassemble_stream(raw_stream)
+                    except BadRequestError as exc:
+                        err_lower = str(exc).lower()
+                        if "stream_options" in err_lower and "stream_options" in active_kwargs:
+                            active_kwargs.pop("stream_options", None)
+                            continue
+                        if "response_format" in err_lower and "response_format" in active_kwargs:
+                            active_kwargs.pop("response_format", None)
+                            continue
                         raise
-                return await reassemble_stream(raw_stream)
+                raise RuntimeError("Exceeded stream parameter fallback attempts")
 
             return await self._call_with_backoff(_invoke_stream)
 
         async def _invoke_non_stream() -> LLMResponse:
-            response = await self._client.chat.completions.create(**kwargs)
+            active_kwargs = dict(kwargs)
+            try:
+                response = await self._client.chat.completions.create(**active_kwargs)
+            except BadRequestError as exc:
+                if "response_format" in str(exc).lower() and "response_format" in active_kwargs:
+                    active_kwargs.pop("response_format", None)
+                    response = await self._client.chat.completions.create(**active_kwargs)
+                else:
+                    raise
             choice = response.choices[0]
             message = choice.message
             tool_calls = [
@@ -403,25 +435,29 @@ class AsyncLLMClient:
                 error_detail,
             )
 
-        schema_json = json.dumps(response_model.model_json_schema(), indent=2)
-        repair_messages = [
-            *messages,
-            {"role": "assistant", "content": content},
+        field_template = _build_field_template(response_model)
+        repair_messages = list(messages)
+        if content.strip():
+            repair_messages.append({"role": "assistant", "content": content})
+        repair_messages.append(
             {
                 "role": "user",
                 "content": (
-                    "Your previous response could not be parsed as valid JSON matching the "
-                    f"required schema `{response_model.__name__}`.\n"
+                    "Your previous response could not be validated as a JSON instance of "
+                    f"`{response_model.__name__}`.\n"
                     f"Validation error: {error_detail}\n\n"
-                    "Respond ONLY with a single ```json fenced block matching this schema:\n"
-                    f"{schema_json}"
+                    "Respond ONLY with a single valid JSON object populated with real values "
+                    "for these exact keys (do NOT return a JSON Schema with 'properties' or "
+                    "'type: object'):\n"
+                    f"{field_template}"
                 ),
-            },
-        ]
+            }
+        )
         repaired = await self.chat_completion(
             repair_messages,
             stage=f"{stage}:repair",
             trace_id=trace_id,
+            response_format={"type": "json_object"},
         )
         json_str = extract_json_payload(repaired.content)
         validated = response_model.model_validate_json(json_str)

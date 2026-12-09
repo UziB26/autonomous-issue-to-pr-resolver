@@ -89,6 +89,7 @@ class ScriptedLLMClient:
         trace_id: str,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
+        response_format: dict[str, Any] | None = None,
         stream: bool | None = None,
     ) -> LLMResponse:
         self.calls.append(stage)

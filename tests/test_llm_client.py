@@ -414,3 +414,53 @@ async def test_streaming_fallback_when_stream_options_rejected() -> None:
     assert len(calls) == 2
     assert "stream_options" in calls[0]
     assert "stream_options" not in calls[1]
+
+
+async def test_response_format_fallback_and_field_template_repair() -> None:
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        LLM_PROVIDER="spark",
+        LLM_API_KEY="ej_test",
+        LLM_STREAM="true",
+    )
+    req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+    seen_kwargs: list[dict[str, Any]] = []
+
+    async def _create(**kwargs: Any) -> Any:
+        seen_kwargs.append(kwargs)
+        if "response_format" in kwargs:
+            raise BadRequestError(
+                "Unsupported parameter: response_format",
+                response=httpx.Response(400, request=req),
+                body=None,
+            )
+        return _async_iter(
+            [
+                _make_chunk(
+                    content=(
+                        '{"fix_summary": "Done", "modified_files": ["a.py"], '
+                        '"root_cause_explanation": "Bug", "verification_notes": "Pass"}'
+                    ),
+                    finish_reason="stop",
+                )
+            ]
+        )
+
+    fake_openai = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_create)))
+    client = AsyncLLMClient(settings, client=fake_openai, max_retries=0, base_backoff=0.0)  # type: ignore[arg-type]
+
+    # Empty initial content triggers repair using concrete JSON template (not JSON Schema)
+    parsed, _ = await client.parse_structured(
+        "",
+        PatchOutcome,
+        messages=[{"role": "user", "content": "fix it"}],
+        stage="patch",
+        trace_id="trace-rf",
+    )
+    assert parsed.fix_summary == "Done"
+    assert len(seen_kwargs) == 2
+    assert seen_kwargs[0].get("response_format") == {"type": "json_object"}
+    assert "response_format" not in seen_kwargs[1]
+    repair_user_prompt = seen_kwargs[0]["messages"][-1]["content"]
+    assert '"fix_summary"' in repair_user_prompt
+    assert '"properties"' not in repair_user_prompt

@@ -103,7 +103,6 @@ def _format_review_prompt(review: PRReviewContext) -> str:
 
 
 def _build_repro_system_prompt() -> str:
-    schema = json.dumps(ReproductionResult.model_json_schema(), indent=2)
     return (
         "You are an autonomous software engineer executing Stage 1: Reproduce & Localize.\n"
         "Your ONLY goal in this stage is to:\n"
@@ -114,13 +113,22 @@ def _build_repro_system_prompt() -> str:
         "4. Run `run_pytest` on the reproduction test and confirm it FAILS on base code.\n"
         "Do NOT modify production source files in this stage.\n\n"
         "Once you have confirmed the reproduction test fails (or cannot be reproduced), "
-        "respond with ONLY a ```json fenced block matching this Pydantic schema:\n"
-        f"{schema}"
+        "respond with ONLY a single ```json object populated with real values for these exact "
+        "keys (do NOT return a JSON Schema with `properties` or `type`):\n"
+        "```json\n"
+        "{\n"
+        '  "root_cause_summary": "<concise explanation of the bug>",\n'
+        '  "target_files": ["<relative/path/to/file.py>"],\n'
+        '  "repro_test_file": "tests/test_repro_example.py",\n'
+        '  "repro_test_name": "test_repro_function_name",\n'
+        '  "confirmed_failing_on_base": true,\n'
+        '  "failure_output_excerpt": "<short pytest failure excerpt>"\n'
+        "}\n"
+        "```"
     )
 
 
 def _build_patch_system_prompt(repro: ReproductionResult) -> str:
-    schema = json.dumps(PatchOutcome.model_json_schema(), indent=2)
     return (
         "You are an autonomous software engineer executing Stage 2: Patch & Iterate.\n"
         f"A failing reproduction test already exists at `{repro.repro_test_file}` "
@@ -132,13 +140,20 @@ def _build_patch_system_prompt(repro: ReproductionResult) -> str:
         "pyproject.toml, uv.lock).\n"
         "4. Run `run_pytest` on the reproduction test and full `tests/`, plus `run_ruff` on `.`.\n"
         "5. Keep the diff small, clean, and well-typed.\n\n"
-        "When tests and ruff pass, respond with ONLY a ```json fenced block matching this schema:\n"
-        f"{schema}"
+        "When tests and ruff pass, respond with ONLY a single ```json object populated with "
+        "real values for these exact keys (do NOT return a JSON Schema):\n"
+        "```json\n"
+        "{\n"
+        '  "fix_summary": "<concise summary of the fix>",\n'
+        '  "modified_files": ["<relative/path/to/file.py>"],\n'
+        '  "root_cause_explanation": "<why the bug occurred>",\n'
+        '  "verification_notes": "<pytest and ruff results>"\n'
+        "}\n"
+        "```"
     )
 
 
 def _build_review_fix_system_prompt() -> str:
-    schema = json.dumps(PatchOutcome.model_json_schema(), indent=2)
     return (
         "You are an autonomous software engineer addressing Pull Request audit feedback "
         "from Autonomous_PR_Auditor.\n"
@@ -151,9 +166,16 @@ def _build_review_fix_system_prompt() -> str:
         "4. Never weaken or delete existing regression tests, and never touch protected files "
         "(.env*, .git/**, .github/workflows/**, pyproject.toml, uv.lock).\n"
         "5. Run `run_pytest` on `tests/` and `run_ruff` on `.` until both exit 0.\n\n"
-        "When all tests and ruff pass, respond with ONLY a ```json fenced block matching "
-        "this schema:\n"
-        f"{schema}"
+        "When all tests and ruff pass, respond with ONLY a single ```json object populated with "
+        "real values for these exact keys (do NOT return a JSON Schema):\n"
+        "```json\n"
+        "{\n"
+        '  "fix_summary": "<concise summary of audit fixes applied>",\n'
+        '  "modified_files": ["<relative/path/to/file.py>"],\n'
+        '  "root_cause_explanation": "<explanation of each addressed finding>",\n'
+        '  "verification_notes": "<pytest and ruff results>"\n'
+        "}\n"
+        "```"
     )
 
 
@@ -174,18 +196,19 @@ async def _run_agent_loop(
     tool_schemas = tools.openai_tool_schemas(allowed_tools=allowed_tools)
     final_content = ""
 
-    for iteration in range(max_iterations):
-        is_last = iteration == max_iterations - 1
+    for iteration in range(max_iterations + 1):
+        allow_tools = iteration < max_iterations
         response = await llm_client.chat_completion(
             messages,
             stage=stage,
             trace_id=trace_id,
-            tools=None if is_last else tool_schemas,
+            tools=tool_schemas if allow_tools else None,
+            response_format=None if allow_tools else {"type": "json_object"},
         )
         total_tokens += response.total_tokens
         messages.append(response.to_assistant_message())
 
-        if response.tool_calls and not is_last:
+        if response.tool_calls and allow_tools:
             for tc in response.tool_calls:
                 tool_calls_count += 1
                 try:
@@ -207,13 +230,13 @@ async def _run_agent_loop(
                         "content": result_text,
                     }
                 )
-            if iteration == max_iterations - 2:
+            if iteration == max_iterations - 1:
                 messages.append(
                     {
                         "role": "user",
                         "content": (
                             "You have reached the maximum number of tool calls. "
-                            "Now return ONLY the final ```json block matching the schema."
+                            "Now return ONLY the final JSON object matching the schema."
                         ),
                     }
                 )
@@ -221,9 +244,6 @@ async def _run_agent_loop(
 
         final_content = response.content
         break
-
-    if not final_content.strip():
-        return None, total_tokens, tool_calls_count
 
     try:
         parsed, repair_tokens = await llm_client.parse_structured(

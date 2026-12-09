@@ -71,6 +71,8 @@ When [`Autonomous_PR_Auditor`](https://github.com/UziB26/Autonomous_PR_Auditor) 
 - Wraps `AsyncOpenAI(..., max_retries=0)` with custom jittered exponential backoff honoring `Retry-After` headers on `429`, `5xx`, connection, and timeout errors (aligned with `Autonomous_PR_Auditor`).
 - Reassembles multi-chunk SSE `delta.tool_calls` (by index), `delta.content`, `reasoning_content` (preserved in multi-turn assistant messages), and `usage`.
 - Extracts structured JSON via line-anchored reverse fenced-block scanning (matching only ```` ```json ```` or untagged ```` ``` ```` blocks so trailing ```` ```python ```` snippets cannot hijack parsing) + `json.JSONDecoder().raw_decode` with 1 automatic format-repair retry.
+- Uses concrete JSON instance field templates (instead of raw JSON Schema objects) alongside `response_format={"type": "json_object"}` (with automatic `BadRequestError` fallback) on final synthesis and repair turns so 35B models like `ornith-1.5-35b` never echo a schema wrapper instead of an instance.
+- Allows `max_iterations` tool-calling turns followed by a dedicated final synthesis turn (`range(max_iterations + 1)`) so the agent never runs out of turns right after running `run_pytest`.
 
 ---
 
