@@ -1,8 +1,9 @@
-"""Async git worktree sandbox lifecycle and branch management."""
+"""Async git worktree sandbox lifecycle and branch management (new or existing PR branch)."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import shutil
@@ -36,8 +37,20 @@ async def run_git(cwd: Path, *args: str) -> tuple[int, str, str]:
     return proc.returncode or 0, stdout, stderr
 
 
+async def _build_auth_git_args(cwd: Path, token: str) -> list[str]:
+    """Build ephemeral git `-c` auth header args for HTTPS GitHub remotes without writing disk."""
+    if not token:
+        return []
+    rc, remote_url, _ = await run_git(cwd, "remote", "get-url", "origin")
+    if rc != 0 or not remote_url.strip().startswith("https://github.com/"):
+        return []
+    raw_creds = f"x-access-token:{token}".encode()
+    encoded = base64.b64encode(raw_creds).decode("ascii")
+    return ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {encoded}"]
+
+
 class WorktreeSandbox:
-    """Async context manager that isolates issue resolution inside a temporary git worktree."""
+    """Async context manager that isolates issue or PR review work inside a temporary worktree."""
 
     def __init__(
         self,
@@ -46,11 +59,16 @@ class WorktreeSandbox:
         repo_name: str,
         issue_number: int,
         branch_name: str | None = None,
+        *,
+        checkout_existing_branch: bool = False,
+        auth_token: str = "",
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.worktree_base_dir = Path(worktree_base_dir).resolve()
         self.repo_name = repo_name
         self.issue_number = issue_number
+        self.checkout_existing_branch = checkout_existing_branch
+        self.auth_token = auth_token
         self.branch_name = branch_name or f"fix/issue-{issue_number}"
         self.worktree_path: Path | None = None
         self._venv_symlinked = False
@@ -59,23 +77,60 @@ class WorktreeSandbox:
         self.worktree_base_dir.mkdir(parents=True, exist_ok=True)
         short_uuid = uuid.uuid4().hex[:8]
         safe_repo = "".join(c if c.isalnum() or c in "-_" else "-" for c in self.repo_name)
+        prefix = "pr" if self.checkout_existing_branch else "issue"
         candidate_path = (
-            self.worktree_base_dir / f"{safe_repo}-issue-{self.issue_number}-{short_uuid}"
+            self.worktree_base_dir / f"{safe_repo}-{prefix}-{self.issue_number}-{short_uuid}"
         )
 
-        rc, stdout, stderr = await run_git(
-            self.repo_root,
-            "worktree",
-            "add",
-            "-B",
-            self.branch_name,
-            str(candidate_path),
-            "HEAD",
-        )
-        if rc != 0:
-            raise SandboxError(
-                f"Failed to create git worktree at {candidate_path}: {stderr or stdout}"
+        if self.checkout_existing_branch:
+            auth_args = await _build_auth_git_args(self.repo_root, self.auth_token)
+            rc_fetch, fetch_out, fetch_err = await run_git(
+                self.repo_root,
+                *auth_args,
+                "fetch",
+                "origin",
+                self.branch_name,
             )
+            if rc_fetch != 0:
+                raise SandboxError(
+                    f"Failed to fetch origin/{self.branch_name}: {fetch_err or fetch_out}"
+                )
+
+            rc, stdout, stderr = await run_git(
+                self.repo_root,
+                "worktree",
+                "add",
+                "-B",
+                self.branch_name,
+                str(candidate_path),
+                f"origin/{self.branch_name}",
+            )
+            if rc != 0:
+                raise SandboxError(
+                    f"Failed to checkout existing PR branch {self.branch_name} "
+                    f"at {candidate_path}: {stderr or stdout}"
+                )
+            await run_git(
+                candidate_path,
+                "branch",
+                "--set-upstream-to",
+                f"origin/{self.branch_name}",
+                self.branch_name,
+            )
+        else:
+            rc, stdout, stderr = await run_git(
+                self.repo_root,
+                "worktree",
+                "add",
+                "-B",
+                self.branch_name,
+                str(candidate_path),
+                "HEAD",
+            )
+            if rc != 0:
+                raise SandboxError(
+                    f"Failed to create git worktree at {candidate_path}: {stderr or stdout}"
+                )
 
         self.worktree_path = candidate_path.resolve()
 
@@ -127,12 +182,12 @@ class WorktreeSandbox:
             raise SandboxError("WorktreeSandbox is not active; enter the context manager first.")
         return self.worktree_path
 
-    async def get_diff_stats(self) -> tuple[int, list[str]]:
-        """Return (total_added_plus_deleted_lines, changed_file_paths) including new files."""
+    async def get_diff_stats(self, base_ref: str = "HEAD") -> tuple[int, list[str]]:
+        """Return (total_added_plus_deleted_lines, changed_file_paths) against base_ref."""
         worktree = self._require_active_path()
-        rc, stdout, stderr = await run_git(worktree, "diff", "--numstat", "HEAD")
+        rc, stdout, stderr = await run_git(worktree, "diff", "--numstat", base_ref)
         if rc != 0:
-            raise SandboxError(f"git diff --numstat failed: {stderr or stdout}")
+            raise SandboxError(f"git diff --numstat {base_ref} failed: {stderr or stdout}")
 
         total_lines = 0
         changed_files: list[str] = []
@@ -179,6 +234,7 @@ class WorktreeSandbox:
         self,
         commit_message: str,
         branch_name: str | None = None,
+        push_token: str = "",
     ) -> None:
         """Stage all non-.venv changes, commit, and push the branch to origin."""
         worktree = self._require_active_path()
@@ -195,8 +251,11 @@ class WorktreeSandbox:
         if rc != 0:
             raise SandboxError(f"git commit failed: {stderr or stdout}")
 
+        effective_token = push_token or self.auth_token
+        auth_args = await _build_auth_git_args(worktree, effective_token)
         rc, stdout, stderr = await run_git(
             worktree,
+            *auth_args,
             "push",
             "-u",
             "origin",

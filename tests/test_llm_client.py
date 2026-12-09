@@ -12,6 +12,8 @@ from app.config import SPARK_DEFAULT_BASE_URL, SPARK_DEFAULT_MODEL, Settings
 from app.llm_client import (
     AsyncLLMClient,
     LLMResponse,
+    ToolCall,
+    compute_retry_delay,
     extract_json_payload,
     reassemble_stream,
 )
@@ -75,13 +77,18 @@ def test_spark_auto_detection_and_headers(monkeypatch: pytest.MonkeyPatch) -> No
         "X-Elenjical-Trace": "trace-1234",
     }
 
-    # Trailing slash normalization on custom ELENJICAL_API_URL without /v1
+    # Trailing slash normalization & elenjical/ prefix stripping (matching Autonomous_PR_Auditor)
     settings_url = Settings(
         _env_file=None,  # type: ignore[call-arg]
         ELENJICAL_API_URL="https://spark.elenjical.example.com/",
+        LLM_MODEL="elenjical/ornith-1.5-35b",
+        GITHUB_TOKEN="gh_default",
+        RESOLVER_GITHUB_TOKEN="ghp_pat_override",
     )
     assert settings_url.resolved_provider == "spark"
     assert settings_url.LLM_BASE_URL == "https://spark.elenjical.example.com/v1"
+    assert settings_url.LLM_MODEL == "ornith-1.5-35b"
+    assert settings_url.effective_github_token == "ghp_pat_override"
 
 
 async def test_sse_stream_reassembly_tool_calls_reasoning_and_usage() -> None:
@@ -211,3 +218,19 @@ async def test_parse_structured_performs_single_format_repair_retry() -> None:
     )
     assert parsed.fix_summary == "Fixed bug"
     assert repair_tokens == 50
+
+
+def test_retry_after_and_reasoning_content_serialization() -> None:
+    exc = SimpleNamespace(response=SimpleNamespace(headers={"Retry-After": "4.5"}))
+    assert compute_retry_delay(exc, attempt=0, base_backoff=1.0) == 4.5  # type: ignore[arg-type]
+
+    resp = LLMResponse(
+        content="",
+        reasoning_content="Need to inspect line 42 first.",
+        tool_calls=[
+            ToolCall(id="call_1", name="read_file_lines", arguments='{"file_path":"a.py"}')
+        ],
+    )
+    msg = resp.to_assistant_message()
+    assert msg["reasoning_content"] == "Need to inspect line 42 first."
+    assert msg["tool_calls"][0]["id"] == "call_1"

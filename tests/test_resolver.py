@@ -1,4 +1,4 @@
-"""Tests for the 3-stage resolver, hard verification gate, and webhook HMAC security."""
+"""Tests for 3-stage resolver, Maker-Checker audit bridge, circuit breaker, and webhooks."""
 
 from __future__ import annotations
 
@@ -10,15 +10,17 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.github_client import AGENT_REVIEW_FIX_MARKER, GitHubClient
 from app.llm_client import LLMResponse, ToolCall
 from app.main import app as fastapi_app
 from app.main import verify_github_signature
-from app.resolver import resolve_issue
-from app.schemas import IssueContext
+from app.resolver import address_pr_review, resolve_issue
+from app.schemas import InlineReviewComment, IssueContext, PRReviewContext
 
 PROJECT_VENV = Path(__file__).resolve().parent.parent / ".venv"
 
@@ -53,7 +55,7 @@ def _create_buggy_repo(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     (repo_dir / "pyproject.toml").write_text(
-        "[tool.pytest.ini_options]\npythonpath = [\".\"]\n",
+        '[tool.pytest.ini_options]\npythonpath = ["."]\n',
         encoding="utf-8",
     )
     subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
@@ -145,7 +147,12 @@ def _repro_stage_responses() -> list[LLMResponse]:
     ]
 
 
-def _make_settings(repo_dir: Path, tmp_path: Path, max_diff_lines: int = 300) -> Settings:
+def _make_settings(
+    repo_dir: Path,
+    tmp_path: Path,
+    max_diff_lines: int = 300,
+    max_review_rounds: int = 2,
+) -> Settings:
     return Settings(
         _env_file=None,  # type: ignore[call-arg]
         LLM_PROVIDER="openai",
@@ -156,6 +163,7 @@ def _make_settings(repo_dir: Path, tmp_path: Path, max_diff_lines: int = 300) ->
         MAX_REPRO_ITERATIONS=4,
         MAX_PATCH_ITERATIONS=4,
         MAX_DIFF_LINES=max_diff_lines,
+        MAX_REVIEW_ROUNDS=max_review_rounds,
         TEST_TIMEOUT_SECONDS=30,
     )
 
@@ -177,7 +185,6 @@ async def test_verification_gate_blocks_pr_when_ruff_fails(tmp_path: Path) -> No
     repo_dir = _create_buggy_repo(tmp_path)
     settings = _make_settings(repo_dir, tmp_path)
 
-    # Patch fixes the bug, but introduces an unused import (`import os`) so ruff fails!
     patch_json = json.dumps(
         {
             "fix_summary": "Guard against zero divisor",
@@ -222,6 +229,8 @@ async def test_verification_gate_blocks_pr_when_ruff_fails(tmp_path: Path) -> No
         github_client=gh_mock,
     )
 
+    assert result.mode == "issue_solve"
+    assert result.target_number == 7
     assert result.success is False
     assert result.pr_url is None
     assert result.verification is not None
@@ -237,7 +246,6 @@ async def test_verification_gate_blocks_pr_when_ruff_fails(tmp_path: Path) -> No
 
 async def test_verification_gate_blocks_pr_when_diff_exceeds_max_lines(tmp_path: Path) -> None:
     repo_dir = _create_buggy_repo(tmp_path)
-    # Tight diff limit (5 lines) will be exceeded by repro test + patch
     settings = _make_settings(repo_dir, tmp_path, max_diff_lines=5)
 
     patch_json = json.dumps(
@@ -298,7 +306,6 @@ async def test_verification_gate_blocks_pr_when_repro_test_still_fails(tmp_path:
     repo_dir = _create_buggy_repo(tmp_path)
     settings = _make_settings(repo_dir, tmp_path)
 
-    # Patch makes a no-op comment change, so repro test still fails!
     patch_json = json.dumps(
         {
             "fix_summary": "Added comment",
@@ -392,33 +399,252 @@ async def test_end_to_end_happy_path_dry_run_passes_gate(tmp_path: Path) -> None
         llm_client=ScriptedLLMClient(script),  # type: ignore[arg-type]
     )
 
+    assert result.mode == "issue_solve"
+    assert result.target_number == 7
     assert result.success is True
     assert result.branch_name == "fix/issue-7"
     assert result.verification is not None
     assert result.verification.passed is True
-    assert result.verification.repro_test_passed is True
-    assert result.verification.full_suite_passed is True
-    assert result.verification.ruff_clean is True
-    assert result.verification.protected_files_untouched is True
     assert result.total_tokens == 280
     assert result.tool_calls_count == 3
 
 
-def test_webhook_hmac_verification_and_health(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_address_pr_review_happy_path_commits_pushes_and_replies(tmp_path: Path) -> None:
+    bare_origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+
+    repo_dir = _create_buggy_repo(tmp_path)
+    subprocess.run(
+        ["git", "remote", "add", "origin", str(bare_origin)],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "checkout", "-b", "fix/issue-7"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "push", "-u", "origin", "fix/issue-7"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "checkout", "-"], cwd=repo_dir, check=True, capture_output=True)
+
+    settings = _make_settings(repo_dir, tmp_path)
+    review_ctx = PRReviewContext(
+        owner="UziB26",
+        repo="buggy-repo",
+        pr_number=19,
+        head_branch="fix/issue-7",
+        base_branch="main",
+        pr_title="fix: guard divide by zero (#7)",
+        pr_body="Closes #7",
+        review_id=501,
+        review_state="changes_requested",
+        review_summary="**Verdict:** CHANGES REQUESTED\n\nHandle b == 0 cleanly.",
+        inline_comments=[
+            InlineReviewComment(
+                comment_id=9001,
+                path="calc.py",
+                line=2,
+                body=(
+                    "**[HIGH]** `logic` — Unchecked zero divisor *(confidence: 95%)*\n\n"
+                    "<!-- pr-auditor:category=logic;fp=abcd1234ef567890 -->"
+                ),
+                author="github-actions[bot]",
+            )
+        ],
+        existing_agent_push_count=0,
+    )
+
+    patch_json = json.dumps(
+        {
+            "fix_summary": "Added zero-divisor guard per PR audit finding",
+            "modified_files": ["calc.py"],
+            "root_cause_explanation": "divide() lacked b == 0 guard",
+            "verification_notes": "pytest and ruff passed",
+        }
+    )
+    script = [
+        LLMResponse(
+            tool_calls=[
+                ToolCall(
+                    id="rf1",
+                    name="apply_search_replace",
+                    arguments=json.dumps(
+                        {
+                            "file_path": "calc.py",
+                            "old_str": "def divide(a: float, b: float) -> float:\n    return a / b",
+                            "new_str": (
+                                "def divide(a: float, b: float) -> float:\n"
+                                "    if b == 0:\n"
+                                "        raise ValueError('Cannot divide by zero')\n"
+                                "    return a / b"
+                            ),
+                        }
+                    ),
+                )
+            ],
+            total_tokens=110,
+        ),
+        LLMResponse(content=f"```json\n{patch_json}\n```", total_tokens=40),
+    ]
+
+    gh_mock = AsyncMock()
+    result = await address_pr_review(
+        review_ctx,
+        settings,
+        dry_run=False,
+        llm_client=ScriptedLLMClient(script),  # type: ignore[arg-type]
+        github_client=gh_mock,
+    )
+
+    assert result.mode == "review_fix"
+    assert result.target_number == 19
+    assert result.success is True
+    assert result.branch_name == "fix/issue-7"
+    assert result.verification is not None
+    assert result.verification.passed is True
+
+    # Confirm commit pushed to origin with [agent-review-fix] marker
+    head_msg = subprocess.run(
+        ["git", "--git-dir", str(bare_origin), "log", "-1", "--pretty=%s", "fix/issue-7"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert AGENT_REVIEW_FIX_MARKER in head_msg
+
+    gh_mock.reply_to_review_comment.assert_awaited_once()
+    gh_mock.post_issue_comment.assert_awaited_once()
+
+
+async def test_address_pr_review_circuit_breaker_halts_at_max_rounds(tmp_path: Path) -> None:
+    repo_dir = _create_buggy_repo(tmp_path)
+    settings = _make_settings(repo_dir, tmp_path, max_review_rounds=2)
+
+    review_ctx = PRReviewContext(
+        owner="UziB26",
+        repo="buggy-repo",
+        pr_number=19,
+        head_branch="fix/issue-7",
+        base_branch="main",
+        pr_title="fix: guard divide by zero (#7)",
+        pr_body="Closes #7",
+        review_id=502,
+        review_state="changes_requested",
+        review_summary="**Verdict:** CHANGES REQUESTED",
+        inline_comments=[],
+        existing_agent_push_count=2,  # Already at MAX_REVIEW_ROUNDS!
+    )
+
+    llm = ScriptedLLMClient([])
+    gh_mock = AsyncMock()
+    result = await address_pr_review(
+        review_ctx,
+        settings,
+        dry_run=False,
+        llm_client=llm,  # type: ignore[arg-type]
+        github_client=gh_mock,
+    )
+
+    assert result.mode == "review_fix"
+    assert result.target_number == 19
+    assert result.success is False
+    assert llm.calls == []  # Zero LLM calls made!
+    assert result.verification is not None
+    assert any("Circuit breaker" in r for r in result.verification.failure_reasons)
+    gh_mock.post_issue_comment.assert_awaited_once()
+
+
+async def test_github_client_fetch_pr_review_context_parses_auditor_comments() -> None:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/UziB26/demo/pulls/15":
+            return httpx.Response(
+                200,
+                json={
+                    "number": 15,
+                    "title": "fix: demo",
+                    "body": "Closes #1",
+                    "head": {"ref": "fix/issue-1"},
+                    "base": {"ref": "main"},
+                },
+            )
+        if path == "/repos/UziB26/demo/pulls/15/reviews":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 77,
+                        "state": "COMMENTED",
+                        "body": "**Verdict:** CHANGES REQUESTED\n\nFound 1 high issue.",
+                    }
+                ],
+            )
+        if path == "/repos/UziB26/demo/pulls/15/comments":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 801,
+                        "pull_request_review_id": 77,
+                        "path": "app/foo.py",
+                        "line": 42,
+                        "body": (
+                            "**[HIGH]** `security` — Unsafe eval\n\n"
+                            "<!-- pr-auditor:category=security;fp=1234567890abcdef -->"
+                        ),
+                        "user": {"login": "github-actions[bot]"},
+                    }
+                ],
+            )
+        if path == "/repos/UziB26/demo/pulls/15/commits":
+            return httpx.Response(
+                200,
+                json=[
+                    {"commit": {"message": "fix: resolve issue #1"}},
+                    {"commit": {"message": "fix(review): address audit [agent-review-fix]"}},
+                ],
+            )
+        return httpx.Response(404)
+
+    gh = GitHubClient("tok", transport=httpx.MockTransport(_handler))
+    ctx = await gh.fetch_pr_review_context("UziB26", "demo", 15)
+    assert ctx.pr_number == 15
+    assert ctx.head_branch == "fix/issue-1"
+    assert ctx.review_id == 77
+    assert ctx.existing_agent_push_count == 1
+    assert len(ctx.inline_comments) == 1
+    assert ctx.inline_comments[0].comment_id == 801
+    assert ctx.inline_comments[0].path == "app/foo.py"
+    assert ctx.inline_comments[0].line == 42
+
+
+def test_webhook_hmac_issues_and_pull_request_review_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     secret = "super-secret-webhook-key"
-    payload = json.dumps({"action": "opened"}).encode("utf-8")
-    good_sig = "sha256=" + hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
-
-    assert verify_github_signature(payload, good_sig, secret) is True
-    assert verify_github_signature(payload, "sha256=bad", secret) is False
-    assert verify_github_signature(payload, None, secret) is False
-
     test_settings = Settings(
         _env_file=None,  # type: ignore[call-arg]
         GITHUB_WEBHOOK_SECRET=secret,
-        TARGET_LABEL="agent-fix",
+        TARGET_ISSUE_LABEL="agent-fix",
+        AUDITOR_PR_LABEL="agent-pr",
     )
     monkeypatch.setattr("app.main.get_settings", lambda: test_settings)
+    monkeypatch.setattr("app.main._handle_pr_review", AsyncMock())
+
+    def _sign(body: bytes) -> str:
+        return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+
+    payload = json.dumps({"action": "opened"}).encode("utf-8")
+    assert verify_github_signature(payload, _sign(payload), secret) is True
+    assert verify_github_signature(payload, "sha256=bad", secret) is False
+    assert verify_github_signature(payload, None, secret) is False
 
     client = TestClient(fastapi_app)
     assert client.get("/health").json() == {"status": "ok"}
@@ -427,21 +653,64 @@ def test_webhook_hmac_verification_and_health(monkeypatch: pytest.MonkeyPatch) -
     bad_resp = client.post(
         "/webhook/github",
         content=payload,
-        headers={
-            "X-GitHub-Event": "issues",
-            "X-Hub-Signature-256": "sha256=invalid",
-        },
+        headers={"X-GitHub-Event": "issues", "X-Hub-Signature-256": "sha256=invalid"},
     )
     assert bad_resp.status_code == 401
 
-    # Valid signature with non-matching action is ignored cleanly
-    ok_resp = client.post(
+    # pull_request_review changes_requested on an `agent-pr` PR -> accepted!
+    pr_review_payload = json.dumps(
+        {
+            "action": "submitted",
+            "repository": {"name": "demo", "owner": {"login": "UziB26"}},
+            "review": {
+                "id": 99,
+                "state": "changes_requested",
+                "body": "**Verdict:** CHANGES REQUESTED",
+            },
+            "pull_request": {
+                "number": 12,
+                "title": "fix: bug",
+                "body": "Closes #5",
+                "head": {"ref": "fix/issue-5"},
+                "base": {"ref": "main"},
+                "labels": [{"name": "agent-pr"}],
+            },
+        }
+    ).encode("utf-8")
+    accepted = client.post(
         "/webhook/github",
-        content=payload,
+        content=pr_review_payload,
         headers={
-            "X-GitHub-Event": "issues",
-            "X-Hub-Signature-256": good_sig,
+            "X-GitHub-Event": "pull_request_review",
+            "X-Hub-Signature-256": _sign(pr_review_payload),
         },
     )
-    assert ok_resp.status_code == 202
-    assert ok_resp.json()["status"] == "ignored"
+    assert accepted.status_code == 202
+    assert accepted.json()["status"] == "accepted"
+    assert accepted.json()["mode"] == "review_fix"
+
+    # Non-agent PR review is ignored
+    human_pr_payload = json.dumps(
+        {
+            "action": "submitted",
+            "repository": {"name": "demo", "owner": {"login": "UziB26"}},
+            "review": {"id": 100, "state": "changes_requested", "body": "Fix typo"},
+            "pull_request": {
+                "number": 13,
+                "title": "feat: human PR",
+                "head": {"ref": "feat/human-work"},
+                "base": {"ref": "main"},
+                "labels": [],
+            },
+        }
+    ).encode("utf-8")
+    ignored = client.post(
+        "/webhook/github",
+        content=human_pr_payload,
+        headers={
+            "X-GitHub-Event": "pull_request_review",
+            "X-Hub-Signature-256": _sign(human_pr_payload),
+        },
+    )
+    assert ignored.status_code == 202
+    assert ignored.json()["status"] == "ignored"

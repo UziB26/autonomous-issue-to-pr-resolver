@@ -1,4 +1,4 @@
-"""Application configuration and Spark by Elenjical auto-detection."""
+"""Application configuration, Spark auto-detection, and Auditor bridge settings."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SPARK_DEFAULT_BASE_URL = "https://appproxyspark-elenjicalsolutions.msappproxy.net/v1"
@@ -40,6 +40,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # LLM & Spark settings
     LLM_PROVIDER: Literal["auto", "spark", "openai", "gemini", "groq"] = "auto"
     LLM_API_KEY: str = ""
     ELENJICAL_API_KEY: str = ""
@@ -51,10 +52,15 @@ class Settings(BaseSettings):
     LLM_TIMEOUT_SECONDS: float = 120.0
     LLM_REASONING_EFFORT: str = "low"
 
+    # GitHub & Autonomous_PR_Auditor Maker-Checker bridge settings
     GITHUB_TOKEN: str = ""
+    RESOLVER_GITHUB_TOKEN: str = ""
     GITHUB_WEBHOOK_SECRET: str = ""
-    TARGET_LABEL: str = "agent-fix"
+    TARGET_ISSUE_LABEL: str = "agent-fix"
+    AUDITOR_PR_LABEL: str = "agent-pr"
+    MAX_REVIEW_ROUNDS: int = Field(default=2, ge=1, le=10)
 
+    # Sandbox & verification limits
     REPO_ROOT: Path = Path(".")
     WORKTREE_BASE_DIR: Path = Path("/tmp/issue-resolver-worktrees")
     MAX_REPRO_ITERATIONS: int = 5
@@ -64,7 +70,6 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _resolve_provider_defaults(self) -> Settings:
-        # Resolve fallback API key & base URL from Elenjical/Spark env vars
         if not self.LLM_API_KEY:
             self.LLM_API_KEY = self.ELENJICAL_API_KEY or self.SPARK_API_KEY
 
@@ -79,6 +84,8 @@ class Settings(BaseSettings):
                 self.LLM_BASE_URL = SPARK_DEFAULT_BASE_URL
             if not self.LLM_MODEL:
                 self.LLM_MODEL = SPARK_DEFAULT_MODEL
+            elif self.LLM_MODEL.lower().startswith("elenjical/"):
+                self.LLM_MODEL = self.LLM_MODEL.split("/", 1)[1]
         elif provider == "gemini":
             if not self.LLM_BASE_URL:
                 self.LLM_BASE_URL = GEMINI_DEFAULT_BASE_URL
@@ -108,6 +115,7 @@ class Settings(BaseSettings):
             self.LLM_API_KEY.startswith("ej_")
             or bool(self.ELENJICAL_API_KEY)
             or bool(self.SPARK_API_KEY)
+            or bool(self.ELENJICAL_API_URL)
             or "spark.elenjical" in base_url_lower
             or "appproxyspark-elenjicalsolutions.msappproxy.net" in base_url_lower
             or model_lower.startswith("ornith")
@@ -137,6 +145,11 @@ class Settings(BaseSettings):
         if self.LLM_STREAM == "false":
             return False
         return self.resolved_provider == "spark"
+
+    @property
+    def effective_github_token(self) -> str:
+        """Token for opening PRs and pushing commits (prefers PAT/App token for downstream CI)."""
+        return self.RESOLVER_GITHUB_TOKEN.strip() or self.GITHUB_TOKEN.strip()
 
 
 @lru_cache

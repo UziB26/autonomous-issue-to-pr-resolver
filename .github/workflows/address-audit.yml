@@ -1,0 +1,70 @@
+name: Address PR Audit Findings (Maker-Checker Bridge)
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  address-audit:
+    if: >-
+      (
+        github.event.review.state == 'changes_requested' ||
+        (
+          github.event.review.state == 'commented' &&
+          contains(github.event.review.body, '**Verdict:** CHANGES REQUESTED')
+        )
+      ) &&
+      (
+        contains(github.event.pull_request.labels.*.name, 'agent-pr') ||
+        startsWith(github.event.pull_request.head.ref, 'fix/issue-')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RESOLVER_GITHUB_TOKEN || secrets.RESOLVER_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python and dependencies
+        run: uv sync --frozen
+
+      - name: Configure git author
+        run: |
+          git config user.name "autonomous-issue-resolver[bot]"
+          git config user.email "autonomous-issue-resolver[bot]@users.noreply.github.com"
+
+      - name: Address PR Review Findings
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESOLVER_GITHUB_TOKEN: ${{ secrets.RESOLVER_GITHUB_TOKEN || secrets.RESOLVER_PAT || secrets.GITHUB_TOKEN }}
+          AUDITOR_PR_LABEL: ${{ vars.AUDITOR_PR_LABEL || 'agent-pr' }}
+          MAX_REVIEW_ROUNDS: ${{ vars.MAX_REVIEW_ROUNDS || '2' }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'auto' }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          ELENJICAL_API_KEY: ${{ secrets.ELENJICAL_API_KEY }}
+          SPARK_API_KEY: ${{ secrets.SPARK_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          ELENJICAL_API_URL: ${{ vars.ELENJICAL_API_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_STREAM: ${{ vars.LLM_STREAM || 'auto' }}
+          LLM_REASONING_EFFORT: ${{ vars.LLM_REASONING_EFFORT || 'low' }}
+          REPO_ROOT: ${{ github.workspace }}
+        run: |
+          uv run python cli.py address-review \
+            --owner "${{ github.repository_owner }}" \
+            --repo "${{ github.event.repository.name }}" \
+            --pr "${{ github.event.pull_request.number }}" \
+            --review-id "${{ github.event.review.id }}"

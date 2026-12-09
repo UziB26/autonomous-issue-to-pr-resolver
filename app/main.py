@@ -1,4 +1,4 @@
-"""FastAPI webhook server with HMAC-SHA256 verification and background issue resolution."""
+"""FastAPI webhook server handling GitHub `issues` and `pull_request_review` events."""
 
 from __future__ import annotations
 
@@ -10,17 +10,18 @@ from typing import Any
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, status
 
 from app.config import Settings, get_settings
-from app.github_client import GitHubClient
-from app.resolver import resolve_issue
-from app.schemas import IssueContext
+from app.github_client import GitHubClient, is_actionable_changes_requested_review
+from app.resolver import address_pr_review, resolve_issue
+from app.schemas import IssueContext, PRReviewContext
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Autonomous Issue-to-PR Resolver",
-    version="0.1.0",
+    version="0.2.0",
     description=(
-        "Local-first autonomous issue resolver with git worktree sandboxes and Spark support."
+        "Local-first autonomous issue resolver & Maker-Checker audit responder "
+        "with git worktree sandboxes and Spark support."
     ),
 )
 
@@ -44,11 +45,12 @@ async def _handle_labeled_issue(
     fallback_issue: IssueContext,
     settings: Settings,
 ) -> None:
-    """Fetch full issue context (including comments) and run the resolver pipeline."""
+    """Fetch full issue context (including comments) and run the issue resolver pipeline."""
     issue_ctx = fallback_issue
     gh_client: GitHubClient | None = None
-    if settings.GITHUB_TOKEN:
-        gh_client = GitHubClient(settings.GITHUB_TOKEN)
+    token = settings.effective_github_token
+    if token:
+        gh_client = GitHubClient(token)
         try:
             issue_ctx = await gh_client.fetch_issue(owner, repo, issue_number)
         except Exception as exc:
@@ -72,6 +74,53 @@ async def _handle_labeled_issue(
         logger.exception("Unhandled error while resolving %s/%s#%d", owner, repo, issue_number)
 
 
+async def _handle_pr_review(
+    owner: str,
+    repo: str,
+    pr_number: int,
+    review_id: int,
+    fallback_review: PRReviewContext,
+    settings: Settings,
+) -> None:
+    """Fetch full PR review context + inline comments and run address_pr_review."""
+    review_ctx = fallback_review
+    gh_client: GitHubClient | None = None
+    token = settings.effective_github_token
+    if token:
+        gh_client = GitHubClient(token)
+        try:
+            review_ctx = await gh_client.fetch_pr_review_context(
+                owner, repo, pr_number, review_id=review_id or None
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to fetch full PR #%d review context via GitHub API (%s); using payload.",
+                pr_number,
+                exc,
+            )
+
+    try:
+        result = await address_pr_review(
+            review_ctx, settings, dry_run=False, github_client=gh_client
+        )
+        logger.info(
+            "Finished PR review #%d on PR #%d: success=%s tokens=%d elapsed=%.2fs",
+            review_id,
+            pr_number,
+            result.success,
+            result.total_tokens,
+            result.elapsed_seconds,
+        )
+    except Exception:
+        logger.exception(
+            "Unhandled error while addressing review #%d on %s/%s#%d",
+            review_id,
+            owner,
+            repo,
+            pr_number,
+        )
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     """Liveness probe endpoint."""
@@ -85,7 +134,7 @@ async def github_webhook(
     x_github_event: str | None = Header(default=None),
     x_hub_signature_256: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Receive GitHub issue webhooks, verify HMAC signature, and queue matching issues."""
+    """Receive GitHub `issues` and `pull_request_review` webhooks with HMAC verification."""
     settings = get_settings()
     if not settings.GITHUB_WEBHOOK_SECRET:
         raise HTTPException(
@@ -100,57 +149,125 @@ async def github_webhook(
             detail="Invalid X-Hub-Signature-256 signature.",
         )
 
-    if x_github_event != "issues":
-        return {"status": "ignored", "reason": f"event={x_github_event}"}
-
     payload: dict[str, Any] = await request.json()
-    action = payload.get("action")
-    label_name = (payload.get("label") or {}).get("name")
-    if action != "labeled" or label_name != settings.TARGET_LABEL:
-        return {
-            "status": "ignored",
-            "reason": f"action={action}, label={label_name}",
-        }
-
     repo_info = payload.get("repository") or {}
     owner = (repo_info.get("owner") or {}).get("login", "")
     repo = repo_info.get("name", "")
-    issue_data = payload.get("issue") or {}
-    issue_number = int(issue_data.get("number", 0))
 
-    if not owner or not repo or issue_number <= 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Malformed GitHub issues webhook payload.",
+    if x_github_event == "issues":
+        action = payload.get("action")
+        label_name = (payload.get("label") or {}).get("name")
+        if action != "labeled" or label_name != settings.TARGET_ISSUE_LABEL:
+            return {
+                "status": "ignored",
+                "reason": f"action={action}, label={label_name}",
+            }
+
+        issue_data = payload.get("issue") or {}
+        issue_number = int(issue_data.get("number", 0))
+        if not owner or not repo or issue_number <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Malformed GitHub issues webhook payload.",
+            )
+
+        labels = [
+            str(lbl["name"])
+            for lbl in issue_data.get("labels", [])
+            if isinstance(lbl, dict) and lbl.get("name")
+        ]
+        fallback_issue = IssueContext(
+            owner=owner,
+            repo=repo,
+            issue_number=issue_number,
+            title=str(issue_data.get("title") or ""),
+            body=str(issue_data.get("body") or ""),
+            comments=[],
+            labels=labels,
         )
+        background_tasks.add_task(
+            _handle_labeled_issue,
+            owner,
+            repo,
+            issue_number,
+            fallback_issue,
+            settings,
+        )
+        return {
+            "status": "accepted",
+            "mode": "issue_solve",
+            "repository": f"{owner}/{repo}",
+            "issue_number": issue_number,
+            "label": label_name,
+        }
 
-    labels = [
-        str(lbl["name"])
-        for lbl in issue_data.get("labels", [])
-        if isinstance(lbl, dict) and lbl.get("name")
-    ]
-    fallback_issue = IssueContext(
-        owner=owner,
-        repo=repo,
-        issue_number=issue_number,
-        title=str(issue_data.get("title") or ""),
-        body=str(issue_data.get("body") or ""),
-        comments=[],
-        labels=labels,
-    )
+    if x_github_event == "pull_request_review":
+        action = payload.get("action")
+        review_data = payload.get("review") or {}
+        review_state = str(review_data.get("state") or "")
+        review_body = str(review_data.get("body") or "")
 
-    background_tasks.add_task(
-        _handle_labeled_issue,
-        owner,
-        repo,
-        issue_number,
-        fallback_issue,
-        settings,
-    )
+        if action != "submitted" or not is_actionable_changes_requested_review(
+            review_state, review_body
+        ):
+            return {
+                "status": "ignored",
+                "reason": f"action={action}, review_state={review_state}",
+            }
 
-    return {
-        "status": "accepted",
-        "repository": f"{owner}/{repo}",
-        "issue_number": issue_number,
-        "label": label_name,
-    }
+        pr_data = payload.get("pull_request") or {}
+        pr_number = int(pr_data.get("number", 0))
+        head_branch = str((pr_data.get("head") or {}).get("ref") or "")
+        base_branch = str((pr_data.get("base") or {}).get("ref") or "main")
+        pr_labels = {
+            str(lbl["name"])
+            for lbl in pr_data.get("labels", [])
+            if isinstance(lbl, dict) and lbl.get("name")
+        }
+
+        is_agent_pr = (
+            settings.AUDITOR_PR_LABEL in pr_labels or head_branch.startswith("fix/issue-")
+        )
+        if not is_agent_pr:
+            return {
+                "status": "ignored",
+                "reason": f"PR #{pr_number} is not labeled {settings.AUDITOR_PR_LABEL!r}",
+            }
+
+        review_id = int(review_data.get("id", 0))
+        if not owner or not repo or pr_number <= 0 or not head_branch:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Malformed GitHub pull_request_review webhook payload.",
+            )
+
+        fallback_review = PRReviewContext(
+            owner=owner,
+            repo=repo,
+            pr_number=pr_number,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            pr_title=str(pr_data.get("title") or ""),
+            pr_body=str(pr_data.get("body") or ""),
+            review_id=review_id,
+            review_state=review_state.lower(),
+            review_summary=review_body,
+        )
+        background_tasks.add_task(
+            _handle_pr_review,
+            owner,
+            repo,
+            pr_number,
+            review_id,
+            fallback_review,
+            settings,
+        )
+        return {
+            "status": "accepted",
+            "mode": "review_fix",
+            "repository": f"{owner}/{repo}",
+            "pr_number": pr_number,
+            "review_id": review_id,
+        }
+
+    return {"status": "ignored", "reason": f"event={x_github_event}"}

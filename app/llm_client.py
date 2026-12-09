@@ -53,10 +53,10 @@ class LLMResponse(BaseModel):
     finish_reason: str | None = None
 
     def to_assistant_message(self) -> dict[str, Any]:
-        """Convert response to an OpenAI chat message dict for conversation history."""
+        """Convert response to an OpenAI chat message dict, preserving reasoning_content."""
         msg: dict[str, Any] = {
             "role": "assistant",
-            "content": self.content or None,
+            "content": self.content or ("" if self.tool_calls else None),
         }
         if self.tool_calls:
             msg["tool_calls"] = [
@@ -65,11 +65,13 @@ class LLMResponse(BaseModel):
                     "type": "function",
                     "function": {
                         "name": tc.name,
-                        "arguments": tc.arguments,
+                        "arguments": tc.arguments or "{}",
                     },
                 }
                 for tc in self.tool_calls
             ]
+        if self.reasoning_content:
+            msg["reasoning_content"] = self.reasoning_content
         return msg
 
 
@@ -133,7 +135,7 @@ async def reassemble_stream(stream: AsyncIterator[Any]) -> LLMResponse:
     """Consume an OpenAI SSE chunk stream and reassemble content, tool_calls, reasoning, usage."""
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
-    tool_calls_by_index: dict[int, dict[str, str]] = {}
+    tool_calls_by_index: dict[int, dict[str, Any]] = {}
     finish_reason: str | None = None
     prompt_tokens = 0
     completion_tokens = 0
@@ -175,7 +177,7 @@ async def reassemble_stream(stream: AsyncIterator[Any]) -> LLMResponse:
                 idx = 0
             entry = tool_calls_by_index.setdefault(
                 idx,
-                {"id": "", "name": "", "arguments": ""},
+                {"id": "", "name": "", "arguments": []},
             )
             tc_id = getattr(tc, "id", None)
             if tc_id:
@@ -188,13 +190,13 @@ async def reassemble_stream(stream: AsyncIterator[Any]) -> LLMResponse:
                     entry["name"] += fn_name
                 fn_args = getattr(fn, "arguments", None)
                 if fn_args:
-                    entry["arguments"] += fn_args
+                    entry["arguments"].append(fn_args)
 
     tool_calls = [
         ToolCall(
             id=entry["id"] or f"call_{idx}",
             name=entry["name"],
-            arguments=entry["arguments"],
+            arguments="".join(entry["arguments"]),
         )
         for idx, entry in sorted(tool_calls_by_index.items())
     ]
@@ -211,12 +213,34 @@ async def reassemble_stream(stream: AsyncIterator[Any]) -> LLMResponse:
 
 
 def _should_retry_error(exc: Exception) -> bool:
-    if isinstance(exc, (RateLimitError, InternalServerError, APIConnectionError, APITimeoutError)):
+    if isinstance(
+        exc,
+        (RateLimitError, InternalServerError, APIConnectionError, APITimeoutError, TimeoutError),
+    ):
         return True
     if isinstance(exc, APIStatusError):
         status = getattr(exc, "status_code", 0) or 0
         return status == 429 or status >= 500
     return False
+
+
+def compute_retry_delay(exc: Exception, attempt: int, base_backoff: float) -> float:
+    """Compute jittered exponential backoff delay, honoring Retry-After when supplied."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers:
+        retry_after = headers.get("retry-after") or headers.get("Retry-After")
+        if retry_after:
+            try:
+                parsed = float(retry_after)
+                if parsed >= 0:
+                    return min(parsed, 60.0)
+            except ValueError:
+                pass
+    if base_backoff <= 0:
+        return 0.0
+    jitter = random.uniform(0.75, 1.25)
+    return min(base_backoff * (2**attempt) * jitter, 60.0)
 
 
 class AsyncLLMClient:
@@ -259,7 +283,7 @@ class AsyncLLMClient:
                 if not _should_retry_error(exc) or attempt >= self.max_retries:
                     raise
                 last_exc = exc
-                delay = self.base_backoff * (2**attempt) + random.uniform(0.05, 0.5)
+                delay = compute_retry_delay(exc, attempt, self.base_backoff)
                 logger.warning(
                     "Transient LLM error (%s); retrying attempt %d/%d in %.2fs",
                     type(exc).__name__,
@@ -267,7 +291,8 @@ class AsyncLLMClient:
                     self.max_retries,
                     delay,
                 )
-                await asyncio.sleep(delay)
+                if delay > 0:
+                    await asyncio.sleep(delay)
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("Unexpected retry exit")
@@ -307,7 +332,7 @@ class AsyncLLMClient:
                 try:
                     raw_stream = await self._client.chat.completions.create(**kwargs)
                 except BadRequestError as exc:
-                    if "stream_options" in str(exc):
+                    if "stream_options" in str(exc).lower():
                         fallback_kwargs = dict(kwargs)
                         fallback_kwargs.pop("stream_options", None)
                         raw_stream = await self._client.chat.completions.create(**fallback_kwargs)

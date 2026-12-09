@@ -128,3 +128,72 @@ async def test_worktree_guaranteed_cleanup_on_exception(tmp_path: Path) -> None:
         text=True,
     )
     assert str(leaked_path) not in wt_list.stdout
+
+
+async def test_worktree_checkout_existing_pr_branch_and_push(tmp_path: Path) -> None:
+    bare_origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+
+    repo_dir = tmp_path / "local-repo"
+    _init_git_repo(repo_dir)
+    subprocess.run(
+        ["git", "remote", "add", "origin", str(bare_origin)],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "checkout", "-b", "fix/issue-12"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    (repo_dir / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n")
+    subprocess.run(
+        ["git", "commit", "-am", "Initial PR commit"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "push", "-u", "origin", "fix/issue-12"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    # Switch main checkout back to default branch so worktree can check out fix/issue-12
+    subprocess.run(["git", "checkout", "-"], cwd=repo_dir, check=True, capture_output=True)
+
+    sandbox = WorktreeSandbox(
+        repo_root=repo_dir,
+        worktree_base_dir=tmp_path / "worktrees",
+        repo_name="local-repo",
+        issue_number=12,
+        branch_name="fix/issue-12",
+        checkout_existing_branch=True,
+    )
+
+    async with sandbox as wt_path:
+        assert "local-repo-pr-12-" in wt_path.name
+        assert "+ 0" in (wt_path / "calc.py").read_text()
+
+        (wt_path / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n")
+        diff_lines, changed = await sandbox.get_diff_stats(base_ref="HEAD")
+        assert diff_lines == 2
+        assert changed == ["calc.py"]
+
+        await sandbox.commit_and_push(
+            "fix(review): simplify return [agent-review-fix]",
+            branch_name="fix/issue-12",
+            push_token="",
+        )
+
+    # Confirm the commit landed on origin/fix/issue-12
+    log_out = subprocess.run(
+        ["git", "--git-dir", str(bare_origin), "log", "-1", "--pretty=%s", "fix/issue-12"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert log_out == "fix(review): simplify return [agent-review-fix]"
+

@@ -1,46 +1,67 @@
 # Usage Guide
 
-This guide explains every way to run the **Autonomous Issue-to-PR Resolver**—locally via CLI, continuously via GitHub Actions, or self-hosted via the FastAPI webhook server.
+This guide covers every way to operate the **Autonomous Issue-to-PR Resolver**, including the native **Maker-Checker** bridge with [`Autonomous_PR_Auditor`](https://github.com/UziB26/Autonomous_PR_Auditor).
 
 ---
 
 ## 1. CLI: Solve a GitHub Issue (`solve`)
 
-The `solve` command fetches an issue and its comments from GitHub, executes the 3-stage Reproduce → Patch → Verify loop inside an isolated git worktree, and opens a Pull Request if the verification gate passes.
+Fetches a GitHub issue + comments, runs the 3-stage Reproduce → Patch → Verify loop inside an isolated git worktree, pushes `fix/issue-<num>` using `RESOLVER_GITHUB_TOKEN`, and opens a PR labeled `agent-pr` (`AUDITOR_PR_LABEL`).
 
 ```bash
 uv run python cli.py solve --issue <ISSUE_NUMBER> [--owner <OWNER>] [--repo <REPO>] [--dry-run]
 ```
-
-### Options
 
 | Flag | Required | Description |
 | --- | --- | --- |
 | `--issue`, `-i` | Yes | GitHub issue number to resolve |
 | `--owner` | No | GitHub repository owner (auto-detected from `git remote get-url origin` if omitted) |
 | `--repo` | No | GitHub repository name (auto-detected from `git remote get-url origin` if omitted) |
-| `--dry-run` | No | Runs the full worktree reproduce → patch → verify pipeline **without** pushing a branch, opening a PR, or posting issue comments |
-
-### Examples
+| `--dry-run` | No | Runs reproduce → patch → verify locally without pushing, opening a PR, or posting comments |
 
 ```bash
-# Auto-detect owner/repo from origin and test safely without opening a PR
+# Safe dry-run
 uv run python cli.py solve --issue 12 --dry-run
 
-# Explicitly target owner/repo and open a PR upon verification pass
-uv run python cli.py solve --owner UziB26 --repo autonomous-issue-to-pr-resolver --issue 12
+# Live run (opens PR labeled `agent-pr` so Autonomous_PR_Auditor triggers automatically)
+uv run python cli.py solve --issue 12
 ```
-
-### Output & Exit Codes
-
-- Displays live stage progress spinners, a **Resolution Summary** panel, a **Verification Gate** pass/fail table, and a **Telemetry** table (total tokens, tool calls, elapsed seconds).
-- Exits `0` if verification passed, or `1` if reproduction failed or any verification gate check failed.
 
 ---
 
-## 2. CLI: Test on an Ad-Hoc Bug (`local-bug`)
+## 2. CLI: Address PR Audit Feedback (`address-review`)
 
-Use `local-bug` to test the resolver on a bug description right on your local checkout—no GitHub issue or `GITHUB_TOKEN` required.
+Fetches a Pull Request's review summary, inline `Autonomous_PR_Auditor` comments (`<!-- pr-auditor:category=...;fp=... -->`), and prior `[agent-review-fix]` commit count, checks out the existing PR branch in an isolated worktree, fixes the findings, passes the hard verification gate, pushes, and replies to each inline review thread.
+
+```bash
+uv run python cli.py address-review --pr <PR_NUMBER> [--review-id <REVIEW_ID>] [--owner <OWNER>] [--repo <REPO>] [--dry-run]
+```
+
+| Flag | Required | Description |
+| --- | --- | --- |
+| `--pr`, `-p` | Yes | Pull Request number to address |
+| `--review-id` | No | Specific review ID (defaults to the latest `CHANGES_REQUESTED` review or `pr-auditor` `COMMENT` fallback) |
+| `--owner` | No | GitHub repository owner (auto-detected from `origin` if omitted) |
+| `--repo` | No | GitHub repository name (auto-detected from `origin` if omitted) |
+| `--dry-run` | No | Runs review-fix and verification gate locally without pushing or posting replies |
+
+```bash
+# Dry-run review-fix locally
+uv run python cli.py address-review --pr 19 --dry-run
+
+# Push fix commit and reply to inline review comments
+uv run python cli.py address-review --pr 19 --review-id 501
+```
+
+### Circuit Breaker Behavior
+
+If the PR already has `>= MAX_REVIEW_ROUNDS` (default `2`) commits containing `[agent-review-fix]`, `address-review` immediately halts without invoking the LLM, posts an escalation comment on the PR, and exits with code `1`.
+
+---
+
+## 3. CLI: Test on an Ad-Hoc Bug (`local-bug`)
+
+Tests the full worktree reproduce → patch → verify loop locally on a free-form bug description without needing a GitHub issue.
 
 ```bash
 uv run python cli.py local-bug \
@@ -49,85 +70,67 @@ uv run python cli.py local-bug \
   [--dry-run | --no-dry-run]
 ```
 
-### Options
-
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--title` | Required | Short summary of the bug |
 | `--description` | Required | Detailed bug report, stack trace, or expected vs. actual behavior |
-| `--dry-run` / `--no-dry-run` | `--dry-run` | Skips git push and PR creation by default for safe local experimentation |
-
-### Example
-
-```bash
-uv run python cli.py local-bug \
-  --title "Fix trailing slash handling in normalize_base_url" \
-  --description "Passing a URL with multiple trailing slashes should normalize cleanly to a single /v1 suffix."
-```
+| `--dry-run` / `--no-dry-run` | `--dry-run` | Skips git push and PR creation by default |
 
 ---
 
-## 3. GitHub Actions Workflow (`agent-fix` Label)
+## 4. GitHub Actions: Maker-Checker Automation
 
-The repository includes [`.github/workflows/issue-resolve.yml`](../.github/workflows/issue-resolve.yml), which automatically triggers whenever an issue is labeled **`agent-fix`**.
+The repository ships two coordinated GitHub Actions workflows:
+
+1. **[`.github/workflows/issue-resolve.yml`](../.github/workflows/issue-resolve.yml)** — Runs `cli.py solve` when an issue is labeled `agent-fix`.
+2. **[`.github/workflows/address-audit.yml`](../.github/workflows/address-audit.yml)** — Runs `cli.py address-review` when a `pull_request_review` (`submitted`) requests changes on a PR labeled `agent-pr` (or branch `fix/issue-*`).
 
 ### Repository Setup Checklist
 
-1. **Create the label** `agent-fix` in your repository (**Issues → Labels**).
-2. **Add Actions Secrets** (**Settings → Secrets and variables → Actions → Secrets**):
-   - For **Spark by Elenjical**: add `ELENJICAL_API_KEY` (starts with `ej_`) or `SPARK_API_KEY`.
-   - For **OpenAI / Gemini / Groq**: add `LLM_API_KEY`.
-   - *(Optional)* `RESOLVER_PAT`: A fine-grained Personal Access Token (or GitHub App token) with `contents: write`, `pull-requests: write`, and `issues: write`. Using a PAT allows PRs opened by this workflow to trigger downstream CI / PR-audit workflows (GitHub's default `GITHUB_TOKEN` suppresses recursive workflow triggers).
-3. **Add Actions Variables** *(optional, under **Variables**)*:
-   - `LLM_PROVIDER` (default: `auto`)
-   - `LLM_BASE_URL` or `ELENJICAL_API_URL`
-   - `LLM_MODEL` (default for Spark: `ornith-1.5-35b`)
-   - `LLM_STREAM` (default: `auto`)
-   - `LLM_REASONING_EFFORT` (default: `low`)
-4. **Trigger a run**: Apply the `agent-fix` label to any open issue.
-
-### What Happens Next
-
-- If all verification gates pass: the workflow pushes `fix/issue-<num>` and opens a PR with `Closes #<num>`, root cause explanation, verification checklist, and token/latency telemetry.
-- If reproduction or verification fails: no PR is opened, and the workflow posts a transparent diagnostic comment on the issue listing the exact failure reasons and trace ID.
+1. **Labels**: Create both `agent-fix` (for issues) and `agent-pr` (for agent-opened PRs) under **Issues → Labels**.
+2. **Actions Secrets** (**Settings → Secrets and variables → Actions → Secrets**):
+   - **LLM key**: `ELENJICAL_API_KEY` (starts with `ej_`, for Spark) or `LLM_API_KEY` (OpenAI / Gemini / Groq).
+   - **`RESOLVER_GITHUB_TOKEN`** *(recommended for Maker-Checker)*: A fine-grained PAT or GitHub App installation token with `contents: write`, `pull-requests: write`, and `issues: write`. Because GitHub suppresses downstream Actions triggers from the default `GITHUB_TOKEN`, using `RESOLVER_GITHUB_TOKEN` ensures that opening a PR or pushing a `[agent-review-fix]` commit automatically triggers `Autonomous_PR_Auditor`!
+3. **Actions Variables** *(optional)*:
+   - `TARGET_ISSUE_LABEL` (default: `agent-fix`)
+   - `AUDITOR_PR_LABEL` (default: `agent-pr`)
+   - `MAX_REVIEW_ROUNDS` (default: `2`)
+   - `LLM_PROVIDER`, `LLM_BASE_URL` / `ELENJICAL_API_URL`, `LLM_MODEL`, `LLM_STREAM`, `LLM_REASONING_EFFORT`
+4. **End-to-End Flow**:
+   - Label an issue `agent-fix` → `issue-resolve.yml` opens a verified PR labeled `agent-pr`.
+   - `Autonomous_PR_Auditor` audits the PR and posts inline findings.
+   - If `Autonomous_PR_Auditor` requests changes → `address-audit.yml` checks out the PR branch, fixes findings, re-verifies with `pytest` & `ruff`, pushes `[agent-review-fix]`, replies inline, and triggers re-audit (up to `MAX_REVIEW_ROUNDS`).
 
 ---
 
-## 4. FastAPI Webhook Server
-
-Run the FastAPI server to receive real-time GitHub issue webhooks on your own infrastructure or workstation.
-
-### Start the Server
+## 5. FastAPI Webhook Server
 
 ```bash
 uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-### Endpoints
-
 | Method & Path | Response | Behavior |
 | --- | --- | --- |
-| `GET /health` | `200 OK` | Returns `{"status": "ok"}` for health checks |
-| `POST /webhook/github` | `202 Accepted` / `401` / `500` | Verifies `X-Hub-Signature-256` with `hmac.compare_digest` using `GITHUB_WEBHOOK_SECRET`. Filters for `X-GitHub-Event: issues`, `action == "labeled"`, and `label.name == TARGET_LABEL`. Queues `resolve_issue` in `BackgroundTasks` and immediately returns `202 Accepted`. |
+| `GET /health` | `200 OK` | Returns `{"status": "ok"}` |
+| `POST /webhook/github` | `202 Accepted` / `401` / `500` | Validates `X-Hub-Signature-256` with `hmac.compare_digest`. Routes `issues` (`labeled` + `TARGET_ISSUE_LABEL`) to `resolve_issue` and `pull_request_review` (`submitted` + `changes_requested` / auditor fallback on `AUDITOR_PR_LABEL` PRs) to `address_pr_review` via `BackgroundTasks`. |
 
-### Configure GitHub Webhook
+### GitHub Webhook Events
 
-In your GitHub repository (**Settings → Webhooks → Add webhook**):
+Under **Settings → Webhooks → Add webhook**, subscribe to both:
+- **Issues**
+- **Pull request reviews**
 
-- **Payload URL**: `https://<your-host>/webhook/github`
-- **Content type**: `application/json`
-- **Secret**: Same value as `GITHUB_WEBHOOK_SECRET` in `.env`
-- **Events**: Select **Let me select individual events** → check **Issues**
+Set **Payload URL** to `https://<your-host>/webhook/github`, **Content type** to `application/json`, and **Secret** to `GITHUB_WEBHOOK_SECRET`.
 
 ---
 
-## 5. Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Likely Cause & Fix |
 | --- | --- |
+| Downstream `Autonomous_PR_Auditor` workflow does not trigger on PR open or review-fix push | Configure `RESOLVER_GITHUB_TOKEN` with a PAT or GitHub App token (GitHub's default `GITHUB_TOKEN` cannot trigger downstream workflows). |
+| Circuit breaker trips immediately on `address-review` | The PR already has `MAX_REVIEW_ROUNDS` `[agent-review-fix]` commits. Review manually or raise `MAX_REVIEW_ROUNDS` if appropriate. |
 | `GITHUB_WEBHOOK_SECRET is not configured` (HTTP 500) | Set `GITHUB_WEBHOOK_SECRET` in `.env` before starting `uvicorn`. |
-| `Invalid X-Hub-Signature-256 signature` (HTTP 401) | Ensure the webhook secret in GitHub matches `GITHUB_WEBHOOK_SECRET` exactly and Content-Type is `application/json`. |
-| Stage 1 aborts ("did not confirm a failing reproduction test on base") | Either the bug could not be reproduced from the issue description, or the test already passed on `HEAD`. Add concrete reproduction steps or a stack trace to the issue and re-apply `agent-fix`. |
-| Stage 3 blocks PR ("Ruff lint check failed") | The agent's patch introduced lint issues. Check the failure comment or CLI output; increase `MAX_PATCH_ITERATIONS` if the issue is complex. |
-| Stage 3 blocks PR ("Diff too large") | Changed lines exceeded `MAX_DIFF_LINES` (default `300`). Raise `MAX_DIFF_LINES` in `.env` if a larger change is legitimately needed. |
-| `Could not detect GitHub owner/repo` in CLI | Your local repo has no `origin` remote or uses an unrecognized URL format. Pass `--owner` and `--repo` explicitly. |
+| `Invalid X-Hub-Signature-256 signature` (HTTP 401) | Confirm the webhook secret matches `GITHUB_WEBHOOK_SECRET` and Content-Type is `application/json`. |
+| Stage 1 aborts ("did not confirm a failing reproduction test on base") | Add concrete reproduction steps or a stack trace to the issue and re-apply `agent-fix`. |
+| Stage 3 blocks push ("Ruff lint check failed" or "Diff too large") | Check the diagnostic comment on the issue/PR; increase `MAX_PATCH_ITERATIONS` or `MAX_DIFF_LINES` if legitimately needed. |

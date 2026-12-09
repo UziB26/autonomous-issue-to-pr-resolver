@@ -1,88 +1,82 @@
 # Architecture & Security
 
-This document describes the internal architecture, safety boundaries, and data contracts of the **Autonomous Issue-to-PR Resolver**.
+This document explains the internal design, Maker-Checker integration with [`Autonomous_PR_Auditor`](https://github.com/UziB26/Autonomous_PR_Auditor), security boundaries, and strict Pydantic v2 contracts of the **Autonomous Issue-to-PR Resolver**.
 
 ---
 
-## 1. End-to-End 3-Stage Pipeline (`app/resolver.py`)
+## 1. Issue-Solve 3-Stage Pipeline (`resolve_issue` in `app/resolver.py`)
 
-Every issue resolution runs inside an isolated `WorktreeSandbox` with a single shared `trace_id` UUID propagated across all LLM calls and PR/issue diagnostics.
+Every issue resolution executes inside a fresh `WorktreeSandbox(checkout_existing_branch=False)` with a shared `trace_id` UUID.
 
-### Stage 1 — Reproduce & Localize (`stage="reproduce"`)
-
-- **Allowed tools**: `list_files`, `search_symbol`, `read_file_lines`, `create_test_file`, `run_pytest`.
-- **Forbidden**: `apply_search_replace` is disabled during Stage 1 so production files cannot be modified before a bug is reproduced.
-- **Structured output**: `ReproductionResult` (`root_cause_summary`, `target_files`, `repro_test_file`, `repro_test_name`, `confirmed_failing_on_base`, `failure_output_excerpt`).
-- **Programmatic check**: Before advancing to Stage 2, Python independently verifies that:
-  1. `confirmed_failing_on_base` is `True`.
-  2. `repro_test_file` exists, parses cleanly via `ast.parse`, and contains at least one `assert` statement.
-  3. Running `pytest <repro_test_file>` exits with a **non-zero** code on the base commit.
-- If reproduction cannot be confirmed within `MAX_REPRO_ITERATIONS`, the pipeline aborts cleanly without opening a PR.
-
-### Stage 2 — Patch & Iterate (`stage="patch"`)
-
-- **Reproduction test lock**: `repro_test_file` is added to `SandboxToolRegistry.read_only_paths`, programmatically blocking any edits to the reproduction test.
-- **Allowed tools**: `list_files`, `search_symbol`, `read_file_lines`, `apply_search_replace`, `run_pytest`, `run_ruff`.
-- **Structured output**: `PatchOutcome` (`fix_summary`, `modified_files`, `root_cause_explanation`, `verification_notes`).
-- Bounded by `MAX_PATCH_ITERATIONS`.
-
-### Stage 3 — Hard Programmatic Verification Gate (`verify_worktree`)
-
-Python executes all gate checks deterministically—never trusting LLM self-reports:
-
-1. **AST Assert Check**: Confirms `repro_test_file` still exists, parses cleanly, and contains at least one `ast.Assert` node.
-2. **Reproduction Test**: Runs `uv run pytest <repro_test_file> -q --tb=short` → must exit `0`.
-3. **Full Test Suite**: Runs `uv run pytest tests/ -q --tb=short` → must exit `0`.
-4. **Linter**: Runs `uv run ruff check .` → must exit `0`.
-5. **Diff Budget**: Calls `sandbox.get_diff_stats()` (counting tracked `git diff --numstat HEAD` lines **plus** newly created untracked files, excluding `.venv`) → must satisfy `0 < diff_line_count <= MAX_DIFF_LINES`.
-6. **Protected Paths**: Confirms zero modified or newly created files match `is_protected_path(...)`.
-
-### Stage 4 — Push & Open PR (or Comment on Failure)
-
-- If `verification.passed and not dry_run`: commits all non-`.venv` changes, pushes `fix/issue-<num>` to `origin`, and opens a GitHub PR with `Closes #<num>`, root cause explanation, verification checklist, and telemetry.
-- If `not verification.passed and not dry_run`: skips push/PR and posts a diagnostic issue comment detailing every failed gate check and the `trace_id`.
+1. **Stage 1 — Reproduce & Localize (`stage="reproduce"`)**:
+   - Allowed tools: `list_files`, `search_symbol`, `read_file_lines`, `create_test_file`, `run_pytest` (`apply_search_replace` is disabled).
+   - Emits `ReproductionResult`.
+   - Python independently verifies `confirmed_failing_on_base == True`, AST presence of `assert` in `repro_test_file`, and non-zero `pytest` exit code on base. Aborts cleanly without opening a PR if reproduction fails.
+2. **Stage 2 — Patch & Iterate (`stage="patch"`)**:
+   - Adds `repro_test_file` to `SandboxToolRegistry.read_only_paths` so the agent is programmatically blocked from weakening or deleting assertions.
+   - Allowed tools: `list_files`, `search_symbol`, `read_file_lines`, `apply_search_replace`, `run_pytest`, `run_ruff`.
+   - Emits `PatchOutcome`.
+3. **Stage 3 — Hard Programmatic Verification Gate (`verify_worktree`)**:
+   - Runs `pytest <repro_test_file>`, full `pytest tests/`, `ruff check .`, `sandbox.get_diff_stats("HEAD")` (`0 < diff_line_count <= MAX_DIFF_LINES`), protected-path check, and AST `assert` check.
+4. **Stage 4 — Push & Open PR**:
+   - Commits and pushes `fix/issue-<num>` using `Settings.effective_github_token` (`RESOLVER_GITHUB_TOKEN` falling back to `GITHUB_TOKEN`), opens a PR with `Closes #<num>` and telemetry, and applies `AUDITOR_PR_LABEL` (`agent-pr`) so `Autonomous_PR_Auditor` triggers automatically.
+   - If blocked, skips push/PR and posts a transparent diagnostic issue comment.
 
 ---
 
-## 2. Isolation & Security Boundaries
+## 2. Maker-Checker Review-Fix Loop (`address_pr_review` in `app/resolver.py`)
 
-### Git Worktree Sandbox (`app/sandbox.py`)
+When [`Autonomous_PR_Auditor`](https://github.com/UziB26/Autonomous_PR_Auditor) reviews an agent PR and requests changes:
 
-- Creates `<WORKTREE_BASE_DIR>/<repo>-issue-<num>-<short_uuid>` on branch `fix/issue-<num>` via `git worktree add -B`.
-- Symlinks `REPO_ROOT/.venv` into `<worktree>/.venv` when present so `uv run --no-sync pytest` and `uv run --no-sync ruff` execute instantaneously offline.
-- Unlinks `.venv` before teardown and always executes `git worktree remove --force` + `git worktree prune` in `__aexit__`, even on unhandled exceptions.
-- Excludes `.venv` from `git add` / `get_diff_stats()` so virtual environment symlinks are never staged or committed.
+1. **Review Detection Compatibility**:
+   - `is_actionable_changes_requested_review()` matches both native `review.state == "changes_requested"` AND `Autonomous_PR_Auditor`'s HTTP 422 fallback (`review.state == "commented"` with `**Verdict:** CHANGES REQUESTED` in the review body).
+   - `GitHubClient.fetch_pr_review_context()` parses inline comments tied to the review (or matching `<!-- pr-auditor:category=<cat>;fp=<fp> -->`) into `list[InlineReviewComment]`, and counts prior `[agent-review-fix]` commits on the PR.
+2. **Hard Circuit Breaker (`MAX_REVIEW_ROUNDS`)**:
+   - Before spawning a worktree or making any LLM call, `address_pr_review` checks `review.existing_agent_push_count >= config.MAX_REVIEW_ROUNDS`.
+   - When reached, it halts immediately and posts a human-handoff escalation comment on the PR, preventing infinite Resolver ↔ Auditor loops.
+3. **Existing PR Branch Worktree**:
+   - Opens `WorktreeSandbox(..., branch_name=review.head_branch, checkout_existing_branch=True)`, which runs `git fetch origin <branch>` and checks out `origin/<branch>` onto a local tracking branch inside the temporary worktree.
+4. **Review-Fix + Verification Gate + Inline Replies**:
+   - Agent addresses inline findings (and optional `Suggested Tests` gaps) using `REVIEW_FIX_TOOLS` (`stage="review_fix"`).
+   - `verify_worktree(..., repro_test_file=None)` independently enforces full `pytest`, `ruff check .`, diff size `<= MAX_DIFF_LINES`, and zero protected-file edits.
+   - On pass: commits with `[agent-review-fix]`, pushes via `RESOLVER_GITHUB_TOKEN` (re-triggering `Autonomous_PR_Auditor`), replies to each inline comment via `POST /pulls/{pr}/comments/{id}/replies`, and posts a round summary comment.
+
+---
+
+## 3. Security & Sandbox Boundaries
+
+### Dual-Mode `WorktreeSandbox` (`app/sandbox.py`)
+
+- Isolates every run in `<WORKTREE_BASE_DIR>/<repo>-<issue|pr>-<num>-<uuid>` and symlinks `REPO_ROOT/.venv` for instant offline `uv run --no-sync`.
+- Passes `push_token` via an ephemeral per-command `git -c http.https://github.com/.extraheader=...` header for HTTPS GitHub remotes—tokens are never written to `.git/config` or remote URLs.
+- Always unlinks `.venv` and runs `git worktree remove --force` + `git worktree prune` in `__aexit__`, even on exceptions.
 
 ### Path-Jailed Tools (`app/tools.py`)
 
-- Every filesystem path is resolved with `(worktree_root / rel_path).resolve()` and verified to reside inside `worktree_root.resolve()`; any path traversal (`../`) or symlink escape raises `PermissionError`.
-- Writes to protected repository paths always raise `PermissionError`:
-  - `.env*` (any basename starting with `.env`)
-  - `.git/**`
-  - `.github/workflows/**`
-  - `pyproject.toml`
-  - `uv.lock`
-- `apply_search_replace` fails fast on `0` matches or `> 1` matches and writes atomically via `tempfile.mkstemp` + `os.replace`.
-- `create_test_file` enforces `tests/*.py` and validates Python syntax via `ast.parse` before touching disk.
+- Every path resolves via `(worktree_root / rel_path).resolve()` and raises `PermissionError` on traversal (`../`) or symlink escapes.
+- Protected paths always reject writes with `PermissionError`: `.env*`, `.git/**`, `.github/workflows/**`, `pyproject.toml`, and `uv.lock`.
+- `apply_search_replace` fails fast on 0 or >1 matches and writes atomically (`tempfile.mkstemp` + `os.replace`).
+- `create_test_file` enforces `tests/*.py` and AST validation via `ast.parse`.
 
-### Webhook Verification (`app/main.py`)
+### Webhook Authentication (`app/main.py`)
 
-- `POST /webhook/github` reads the raw request body and verifies `X-Hub-Signature-256` via constant-time `hmac.compare_digest` against `GITHUB_WEBHOOK_SECRET` before parsing or queuing any work.
+- `POST /webhook/github` verifies `X-Hub-Signature-256` with `hmac.compare_digest` before routing `issues` or `pull_request_review` payloads.
 
 ---
 
-## 3. SSE-Enabled LLM Client (`app/llm_client.py`)
+## 4. SSE-Enabled LLM Client (`app/llm_client.py`)
 
-- Instantiates `AsyncOpenAI(..., max_retries=0)` and applies custom jittered exponential backoff on HTTP `429`, `5xx`, connection, and timeout errors to avoid SDK retry stalls.
-- Consumes SSE streams (`stream=True`, `stream_options={"include_usage": True}`) and reassembles split `delta.tool_calls` by index, `delta.content`, `reasoning_content`, and final token `usage`.
-- Extracts structured JSON via reverse fenced-block scanning combined with `json.JSONDecoder().raw_decode` (preserving outermost JSON objects with nested braces) and performs up to **1 automatic format-repair retry** before raising on schema mismatch.
+- Wraps `AsyncOpenAI(..., max_retries=0)` with custom jittered exponential backoff honoring `Retry-After` headers on `429`, `5xx`, connection, and timeout errors (aligned with `Autonomous_PR_Auditor`).
+- Reassembles multi-chunk SSE `delta.tool_calls` (by index), `delta.content`, `reasoning_content` (preserved in multi-turn assistant messages), and `usage`.
+- Extracts structured JSON via reverse fenced-block scanning + `json.JSONDecoder().raw_decode` with 1 automatic format-repair retry.
 
 ---
 
-## 4. Pydantic v2 Schemas (`app/schemas.py`)
+## 5. Pydantic v2 Schemas (`app/schemas.py`)
 
 - `IssueContext`: Normalized issue metadata (`owner`, `repo`, `issue_number`, `title`, `body`, `comments`, `labels`).
-- `ReproductionResult`: Stage 1 output capturing root cause, target files, test path/name, and failing confirmation.
-- `PatchOutcome`: Stage 2 output capturing fix summary, modified files, explanation, and notes.
-- `VerificationGateReport`: Deterministic Stage 3 report with per-check booleans, `diff_line_count`, and `failure_reasons`.
-- `ResolutionResult`: End-to-end result with `success`, `branch_name`, `pr_url`, stage outputs, `total_tokens`, `tool_calls_count`, and `elapsed_seconds`.
+- `InlineReviewComment`: Single inline PR audit comment (`comment_id`, `path`, `line`, `body`, `author`).
+- `PRReviewContext`: Full PR review payload (`owner`, `repo`, `pr_number`, `head_branch`, `base_branch`, `pr_title`, `pr_body`, `review_id`, `review_state`, `review_summary`, `inline_comments`, `existing_agent_push_count`).
+- `ReproductionResult` & `PatchOutcome`: Structured outputs for Stage 1 and Stage 2 / Review-Fix.
+- `VerificationGateReport`: Deterministic verification gate report.
+- `ResolutionResult`: Unified end-to-end outcome (`mode: Literal["issue_solve", "review_fix"]`, `target_number`, `success`, `branch_name`, `pr_url`, stage outputs, and telemetry).

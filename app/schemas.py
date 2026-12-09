@@ -1,6 +1,8 @@
-"""Strict Pydantic v2 schemas for issues, agent stages, verification, and PR results."""
+"""Strict Pydantic v2 schemas for issues, PR reviews, edits, verification, and resolution."""
 
 from __future__ import annotations
+
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -17,6 +19,33 @@ class IssueContext(BaseModel):
     labels: list[str] = Field(default_factory=list)
 
 
+class InlineReviewComment(BaseModel):
+    """Single inline PR review comment (e.g. authored by Autonomous_PR_Auditor)."""
+
+    comment_id: int
+    path: str
+    line: int | None = None
+    body: str
+    author: str
+
+
+class PRReviewContext(BaseModel):
+    """Normalized Pull Request review payload used by the Maker-Checker address-review flow."""
+
+    owner: str
+    repo: str
+    pr_number: int
+    head_branch: str
+    base_branch: str
+    pr_title: str
+    pr_body: str
+    review_id: int
+    review_state: str
+    review_summary: str
+    inline_comments: list[InlineReviewComment] = Field(default_factory=list)
+    existing_agent_push_count: int = 0
+
+
 class ReproductionResult(BaseModel):
     """Structured output emitted at the end of Stage 1 (Reproduce & Localize)."""
 
@@ -29,7 +58,7 @@ class ReproductionResult(BaseModel):
 
 
 class PatchOutcome(BaseModel):
-    """Structured output emitted at the end of Stage 2 (Patch & Iterate)."""
+    """Structured output emitted at the end of Stage 2 (Patch & Iterate) or Review-Fix."""
 
     fix_summary: str
     modified_files: list[str]
@@ -50,9 +79,10 @@ class VerificationGateReport(BaseModel):
 
 
 class ResolutionResult(BaseModel):
-    """End-to-end outcome of resolving a single issue."""
+    """End-to-end outcome of resolving an issue or addressing PR audit feedback."""
 
-    issue_number: int
+    mode: Literal["issue_solve", "review_fix"]
+    target_number: int
     success: bool
     branch_name: str
     pr_url: str | None = None

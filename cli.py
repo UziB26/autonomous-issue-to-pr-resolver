@@ -14,12 +14,15 @@ from rich.table import Table
 
 from app.config import Settings
 from app.github_client import GitHubClient
-from app.resolver import resolve_issue
+from app.resolver import address_pr_review, resolve_issue
 from app.schemas import IssueContext, ResolutionResult
 
 cli = typer.Typer(
     name="issue-resolver",
-    help="Local-first Autonomous Issue-to-PR Resolver with Spark by Elenjical support.",
+    help=(
+        "Local-first Autonomous Issue-to-PR Resolver & Maker-Checker Audit Responder "
+        "with Spark by Elenjical support."
+    ),
     no_args_is_help=True,
 )
 console = Console()
@@ -55,10 +58,12 @@ def detect_github_remote(repo_root: Path) -> tuple[str, str]:
 def _render_result(result: ResolutionResult) -> None:
     status_style = "bold green" if result.success else "bold red"
     status_text = "PASSED" if result.success else "FAILED / BLOCKED"
+    target_kind = "PR" if result.mode == "review_fix" else "Issue"
 
     summary_lines = [
+        f"Mode: [magenta]{result.mode}[/magenta]",
         f"Status: [{status_style}]{status_text}[/{status_style}]",
-        f"Issue: #{result.issue_number}",
+        f"{target_kind}: #{result.target_number}",
         f"Branch: [cyan]{result.branch_name}[/cyan]",
         f"PR URL: {result.pr_url or '(none)'}",
     ]
@@ -79,7 +84,8 @@ def _render_result(result: ResolutionResult) -> None:
         def _fmt(ok: bool) -> str:
             return "[green]PASS[/green]" if ok else "[red]FAIL[/red]"
 
-        gate_table.add_row("Reproduction test passes", _fmt(v.repro_test_passed))
+        if result.mode == "issue_solve":
+            gate_table.add_row("Reproduction test passes", _fmt(v.repro_test_passed))
         gate_table.add_row("Full pytest suite passes", _fmt(v.full_suite_passed))
         gate_table.add_row("Ruff lint clean", _fmt(v.ruff_clean))
         gate_table.add_row("Protected files untouched", _fmt(v.protected_files_untouched))
@@ -126,11 +132,58 @@ def solve(
     )
 
     async def _run() -> ResolutionResult:
-        gh = GitHubClient(settings.GITHUB_TOKEN)
+        gh = GitHubClient(settings.effective_github_token)
         with console.status(f"Fetching issue #{issue} from GitHub...") as status:
             issue_ctx = await gh.fetch_issue(owner, repo, issue)
             return await resolve_issue(
                 issue_ctx,
+                settings,
+                dry_run=dry_run,
+                github_client=gh,
+                on_stage=lambda msg: status.update(msg),
+            )
+
+    result = asyncio.run(_run())
+    _render_result(result)
+    if not result.success:
+        raise typer.Exit(code=1)
+
+
+@cli.command("address-review")
+def address_review(
+    pr: int = typer.Option(..., "--pr", "-p", help="GitHub Pull Request number to fix."),
+    review_id: int | None = typer.Option(
+        None,
+        "--review-id",
+        help="Specific PR review ID to address (defaults to latest CHANGES_REQUESTED review).",
+    ),
+    owner: str | None = typer.Option(None, "--owner", help="GitHub repository owner."),
+    repo: str | None = typer.Option(None, "--repo", help="GitHub repository name."),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Run review-fix & verification gate locally without pushing or replying.",
+    ),
+) -> None:
+    """Address Autonomous_PR_Auditor changes_requested feedback on an existing PR branch."""
+    settings = Settings()
+    if not owner or not repo:
+        detected_owner, detected_repo = detect_github_remote(settings.REPO_ROOT)
+        owner = owner or detected_owner
+        repo = repo or detected_repo
+
+    console.print(
+        f"[bold]Addressing review on {owner}/{repo} PR #{pr}[/bold] "
+        f"(provider=[cyan]{settings.resolved_provider}[/cyan], "
+        f"model=[cyan]{settings.LLM_MODEL}[/cyan], dry_run={dry_run})"
+    )
+
+    async def _run() -> ResolutionResult:
+        gh = GitHubClient(settings.effective_github_token)
+        with console.status(f"Fetching review context for PR #{pr}...") as status:
+            review_ctx = await gh.fetch_pr_review_context(owner, repo, pr, review_id=review_id)
+            return await address_pr_review(
+                review_ctx,
                 settings,
                 dry_run=dry_run,
                 github_client=gh,

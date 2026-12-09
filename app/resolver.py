@@ -1,4 +1,4 @@
-"""3-stage Test-Driven Autonomous Issue-to-PR Resolver state machine."""
+"""3-stage Test-Driven Resolver & Maker-Checker PR Review-Fix state machine."""
 
 from __future__ import annotations
 
@@ -14,12 +14,13 @@ from typing import Any
 from pydantic import BaseModel
 
 from app.config import Settings
-from app.github_client import GitHubClient
+from app.github_client import AGENT_REVIEW_FIX_MARKER, GitHubClient
 from app.llm_client import AsyncLLMClient
 from app.sandbox import WorktreeSandbox
 from app.schemas import (
     IssueContext,
     PatchOutcome,
+    PRReviewContext,
     ReproductionResult,
     ResolutionResult,
     VerificationGateReport,
@@ -41,6 +42,16 @@ PATCH_TOOLS = {
     "read_file_lines",
     "list_files",
     "apply_search_replace",
+    "run_pytest",
+    "run_ruff",
+}
+
+REVIEW_FIX_TOOLS = {
+    "search_symbol",
+    "read_file_lines",
+    "list_files",
+    "apply_search_replace",
+    "create_test_file",
     "run_pytest",
     "run_ruff",
 }
@@ -67,6 +78,27 @@ def _format_issue_prompt(issue: IssueContext) -> str:
     parts.append("\n### Description\n" + (issue.body or "(no description provided)"))
     if issue.comments:
         parts.append("\n### Comments\n" + "\n\n".join(issue.comments))
+    return "\n".join(parts)
+
+
+def _format_review_prompt(review: PRReviewContext) -> str:
+    parts = [
+        f"Pull Request #{review.pr_number}: {review.pr_title}",
+        f"Repository: {review.owner}/{review.repo}",
+        f"Branch: {review.head_branch} -> {review.base_branch}",
+        f"Review ID: {review.review_id} (state: {review.review_state})",
+        f"Prior automated review-fix rounds: {review.existing_agent_push_count}",
+        "\n### PR Description\n" + (review.pr_body or "(empty)"),
+        "\n### Auditor Review Summary\n" + (review.review_summary or "(no summary body)"),
+    ]
+    if review.inline_comments:
+        parts.append("\n### Inline Audit Findings to Address")
+        for comment in review.inline_comments:
+            loc = f"{comment.path}:{comment.line}" if comment.line is not None else comment.path
+            parts.append(
+                f"\n#### Finding (comment_id={comment.comment_id}) at `{loc}` "
+                f"by @{comment.author}\n{comment.body}"
+            )
     return "\n".join(parts)
 
 
@@ -101,6 +133,26 @@ def _build_patch_system_prompt(repro: ReproductionResult) -> str:
         "4. Run `run_pytest` on the reproduction test and full `tests/`, plus `run_ruff` on `.`.\n"
         "5. Keep the diff small, clean, and well-typed.\n\n"
         "When tests and ruff pass, respond with ONLY a ```json fenced block matching this schema:\n"
+        f"{schema}"
+    )
+
+
+def _build_review_fix_system_prompt() -> str:
+    schema = json.dumps(PatchOutcome.model_json_schema(), indent=2)
+    return (
+        "You are an autonomous software engineer addressing Pull Request audit feedback "
+        "from Autonomous_PR_Auditor.\n"
+        "Rules:\n"
+        "1. Read each inline audit finding and the review summary carefully.\n"
+        "2. Use `read_file_lines` before patching, then apply minimal, surgical fixes via "
+        "`apply_search_replace`.\n"
+        "3. If the auditor identified test gaps, add focused tests under `tests/` using "
+        "`create_test_file` (with explicit `assert` statements).\n"
+        "4. Never weaken or delete existing regression tests, and never touch protected files "
+        "(.env*, .git/**, .github/workflows/**, pyproject.toml, uv.lock).\n"
+        "5. Run `run_pytest` on `tests/` and `run_ruff` on `.` until both exit 0.\n\n"
+        "When all tests and ruff pass, respond with ONLY a ```json fenced block matching "
+        "this schema:\n"
         f"{schema}"
     )
 
@@ -182,32 +234,35 @@ async def verify_worktree(
     worktree_path: Path,
     sandbox: WorktreeSandbox,
     tools: SandboxToolRegistry,
-    repro_test_file: str,
+    repro_test_file: str | None,
     max_diff_lines: int,
+    *,
+    base_ref: str = "HEAD",
 ) -> VerificationGateReport:
     """Deterministic Stage 3 verification gate; never trusts LLM self-reports."""
     failure_reasons: list[str] = []
 
-    # 1. Confirm reproduction test file exists and still has assert statements
-    repro_path = (worktree_path / repro_test_file).resolve()
-    repro_has_asserts = _file_contains_assert(repro_path)
-    if not repro_has_asserts:
-        failure_reasons.append(
-            f"Reproduction test `{repro_test_file}` is missing, invalid Python, "
-            "or contains no `assert` statements."
-        )
-
-    # 2. Run reproduction test
-    if repro_has_asserts:
-        repro_rc, repro_out = await tools.run_pytest_raw(repro_test_file)
-        repro_test_passed = repro_rc == 0
-        if not repro_test_passed:
+    # 1 & 2. Reproduction test AST check + execution (required for issue_solve mode)
+    if repro_test_file is not None:
+        repro_path = (worktree_path / repro_test_file).resolve()
+        repro_has_asserts = _file_contains_assert(repro_path)
+        if not repro_has_asserts:
             failure_reasons.append(
-                f"Reproduction test `{repro_test_file}` failed (exit_code={repro_rc}): "
-                f"{repro_out.splitlines()[-1] if repro_out.strip() else 'no output'}"
+                f"Reproduction test `{repro_test_file}` is missing, invalid Python, "
+                "or contains no `assert` statements."
             )
+            repro_test_passed = False
+        else:
+            repro_rc, repro_out = await tools.run_pytest_raw(repro_test_file)
+            repro_test_passed = repro_rc == 0
+            if not repro_test_passed:
+                failure_reasons.append(
+                    f"Reproduction test `{repro_test_file}` failed (exit_code={repro_rc}): "
+                    f"{repro_out.splitlines()[-1] if repro_out.strip() else 'no output'}"
+                )
     else:
-        repro_test_passed = False
+        repro_has_asserts = True
+        repro_test_passed = True
 
     # 3. Run full pytest suite
     suite_rc, suite_out = await tools.run_pytest_raw("tests/")
@@ -228,7 +283,7 @@ async def verify_worktree(
         )
 
     # 5. Diff size & protected file checks
-    diff_line_count, changed_files = await sandbox.get_diff_stats()
+    diff_line_count, changed_files = await sandbox.get_diff_stats(base_ref=base_ref)
     if diff_line_count <= 0:
         failure_reasons.append("Diff is empty (0 modified lines).")
     elif diff_line_count > max_diff_lines:
@@ -299,18 +354,47 @@ def _format_pr_body(
 
 
 def _format_failure_comment(
-    issue: IssueContext,
+    target_label: str,
     stage: str,
     reasons: list[str],
     trace_id: str,
 ) -> str:
     bullet_list = "\n".join(f"- {r}" for r in reasons) or "- Unknown error"
     return (
-        f"### Autonomous Issue Resolver — No PR Opened\n\n"
-        f"Automated resolution for #{issue.issue_number} stopped during **{stage}** "
-        f"and did not open a Pull Request.\n\n"
+        f"### Autonomous Issue Resolver — Blocked\n\n"
+        f"Automated resolution for {target_label} stopped during **{stage}** "
+        f"and did not push changes.\n\n"
         f"**Reasons:**\n{bullet_list}\n\n"
         f"_Trace ID: `{trace_id}`_\n"
+    )
+
+
+def _format_review_fix_summary_comment(
+    review: PRReviewContext,
+    patch: PatchOutcome,
+    verification: VerificationGateReport,
+    *,
+    round_number: int,
+    max_rounds: int,
+    total_tokens: int,
+    tool_calls_count: int,
+    elapsed_seconds: float,
+    trace_id: str,
+) -> str:
+    modified = "\n".join(f"- `{f}`" for f in patch.modified_files) or "- (see diff)"
+    return (
+        f"### Automated Audit Follow-Up (Round {round_number}/{max_rounds})\n\n"
+        f"Addressed review #{review.review_id} on `{review.head_branch}`.\n\n"
+        f"**Summary:** {patch.fix_summary}\n\n"
+        f"**Modified Files:**\n{modified}\n\n"
+        f"**Verification Gate:**\n"
+        f"- [x] Full `pytest` suite passes\n"
+        f"- [x] `ruff check .` clean\n"
+        f"- [x] Protected files untouched\n"
+        f"- Diff size: **{verification.diff_line_count}** changed lines\n\n"
+        f"_Trace ID: `{trace_id}` · Tokens: `{total_tokens}` · "
+        f"Tool calls: `{tool_calls_count}` · Elapsed: `{elapsed_seconds:.2f}s`_\n"
+        f"<!-- issue-resolver:review-round={round_number} -->"
     )
 
 
@@ -327,8 +411,9 @@ async def resolve_issue(
     start_time = time.monotonic()
     trace_id = str(uuid.uuid4())
     branch_name = f"fix/issue-{issue.issue_number}"
+    push_token = config.effective_github_token
     client = llm_client or AsyncLLMClient(config)
-    gh = github_client or (GitHubClient(config.GITHUB_TOKEN) if config.GITHUB_TOKEN else None)
+    gh = github_client or (GitHubClient(push_token) if push_token else None)
 
     total_tokens = 0
     tool_calls_count = 0
@@ -347,6 +432,8 @@ async def resolve_issue(
         repo_name=issue.repo,
         issue_number=issue.issue_number,
         branch_name=branch_name,
+        checkout_existing_branch=False,
+        auth_token=push_token,
     )
     async with sandbox as worktree_path:
         tools = SandboxToolRegistry(
@@ -381,7 +468,7 @@ async def resolve_issue(
                     issue.repo,
                     issue.issue_number,
                     _format_failure_comment(
-                        issue,
+                        f"#{issue.issue_number}",
                         "Stage 1 (Reproduce)",
                         [
                             "Agent did not return a valid ReproductionResult within "
@@ -391,7 +478,8 @@ async def resolve_issue(
                     ),
                 )
             return ResolutionResult(
-                issue_number=issue.issue_number,
+                mode="issue_solve",
+                target_number=issue.issue_number,
                 success=False,
                 branch_name=branch_name,
                 total_tokens=total_tokens,
@@ -422,10 +510,13 @@ async def resolve_issue(
                     issue.owner,
                     issue.repo,
                     issue.issue_number,
-                    _format_failure_comment(issue, "Stage 1 (Reproduce)", [reason], trace_id),
+                    _format_failure_comment(
+                        f"#{issue.issue_number}", "Stage 1 (Reproduce)", [reason], trace_id
+                    ),
                 )
             return ResolutionResult(
-                issue_number=issue.issue_number,
+                mode="issue_solve",
+                target_number=issue.issue_number,
                 success=False,
                 branch_name=branch_name,
                 reproduction=reproduction,
@@ -487,7 +578,11 @@ async def resolve_issue(
             if not dry_run:
                 _notify("Verification passed! Pushing branch and opening Pull Request...")
                 commit_msg = f"fix: resolve issue #{issue.issue_number} ({issue.title[:60]})"
-                await sandbox.commit_and_push(commit_msg, branch_name=branch_name)
+                await sandbox.commit_and_push(
+                    commit_msg,
+                    branch_name=branch_name,
+                    push_token=push_token,
+                )
                 if gh is not None:
                     base_branch = await gh.get_default_branch(issue.owner, issue.repo)
                     effective_patch = patch or PatchOutcome(
@@ -506,6 +601,7 @@ async def resolve_issue(
                         elapsed_seconds=elapsed,
                         trace_id=trace_id,
                     )
+                    pr_labels = [config.AUDITOR_PR_LABEL] if config.AUDITOR_PR_LABEL else None
                     pr_url = await gh.create_pull_request(
                         owner=issue.owner,
                         repo=issue.repo,
@@ -513,9 +609,11 @@ async def resolve_issue(
                         base_branch=base_branch,
                         title=f"fix: {issue.title} (#{issue.issue_number})",
                         body=pr_body,
+                        labels=pr_labels,
                     )
             return ResolutionResult(
-                issue_number=issue.issue_number,
+                mode="issue_solve",
+                target_number=issue.issue_number,
                 success=True,
                 branch_name=branch_name,
                 pr_url=pr_url,
@@ -534,7 +632,7 @@ async def resolve_issue(
                 issue.repo,
                 issue.issue_number,
                 _format_failure_comment(
-                    issue,
+                    f"#{issue.issue_number}",
                     "Stage 3 (Verification Gate)",
                     verification.failure_reasons,
                     trace_id,
@@ -542,11 +640,224 @@ async def resolve_issue(
             )
 
         return ResolutionResult(
-            issue_number=issue.issue_number,
+            mode="issue_solve",
+            target_number=issue.issue_number,
             success=False,
             branch_name=branch_name,
             pr_url=None,
             reproduction=reproduction,
+            patch=patch,
+            verification=verification,
+            total_tokens=total_tokens,
+            tool_calls_count=tool_calls_count,
+            elapsed_seconds=elapsed,
+        )
+
+
+async def address_pr_review(
+    review: PRReviewContext,
+    config: Settings,
+    dry_run: bool = False,
+    *,
+    llm_client: AsyncLLMClient | None = None,
+    github_client: GitHubClient | None = None,
+    on_stage: Callable[[str], None] | None = None,
+) -> ResolutionResult:
+    """Maker-Checker loop: address Autonomous_PR_Auditor review findings on an existing PR."""
+    start_time = time.monotonic()
+    trace_id = str(uuid.uuid4())
+    push_token = config.effective_github_token
+    client = llm_client or AsyncLLMClient(config)
+    gh = github_client or (GitHubClient(push_token) if push_token else None)
+    pr_url = f"https://github.com/{review.owner}/{review.repo}/pull/{review.pr_number}"
+
+    def _notify(msg: str) -> None:
+        if on_stage is not None:
+            on_stage(msg)
+
+    # Hard circuit breaker preventing infinite Resolver <-> Auditor ping-pong loops
+    if review.existing_agent_push_count >= config.MAX_REVIEW_ROUNDS:
+        reason = (
+            f"Circuit breaker tripped: reached MAX_REVIEW_ROUNDS="
+            f"{config.MAX_REVIEW_ROUNDS} ({review.existing_agent_push_count} automated "
+            "review-fix rounds already pushed). Escalating to a human maintainer."
+        )
+        _notify(reason)
+        if not dry_run and gh is not None:
+            await gh.post_issue_comment(
+                review.owner,
+                review.repo,
+                review.pr_number,
+                _format_failure_comment(
+                    f"PR #{review.pr_number}",
+                    "Circuit Breaker (MAX_REVIEW_ROUNDS)",
+                    [reason],
+                    trace_id,
+                ),
+            )
+        return ResolutionResult(
+            mode="review_fix",
+            target_number=review.pr_number,
+            success=False,
+            branch_name=review.head_branch,
+            pr_url=pr_url,
+            verification=VerificationGateReport(
+                passed=False,
+                repro_test_passed=False,
+                full_suite_passed=False,
+                ruff_clean=False,
+                diff_line_count=0,
+                protected_files_untouched=True,
+                failure_reasons=[reason],
+            ),
+            elapsed_seconds=time.monotonic() - start_time,
+        )
+
+    total_tokens = 0
+    tool_calls_count = 0
+    patch: PatchOutcome | None = None
+    verification: VerificationGateReport | None = None
+
+    sandbox = WorktreeSandbox(
+        repo_root=config.REPO_ROOT,
+        worktree_base_dir=config.WORKTREE_BASE_DIR,
+        repo_name=review.repo,
+        issue_number=review.pr_number,
+        branch_name=review.head_branch,
+        checkout_existing_branch=True,
+        auth_token=push_token,
+    )
+    async with sandbox as worktree_path:
+        tools = SandboxToolRegistry(
+            worktree_root=worktree_path,
+            test_timeout_seconds=config.TEST_TIMEOUT_SECONDS,
+        )
+
+        # --- Review-Fix Stage ---
+        _notify(
+            f"Addressing {len(review.inline_comments)} audit finding(s) "
+            f"on PR #{review.pr_number}..."
+        )
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _build_review_fix_system_prompt()},
+            {"role": "user", "content": _format_review_prompt(review)},
+        ]
+        patch_model, tokens_fix, calls_fix = await _run_agent_loop(
+            llm_client=client,
+            tools=tools,
+            messages=messages,
+            allowed_tools=REVIEW_FIX_TOOLS,
+            max_iterations=config.MAX_PATCH_ITERATIONS,
+            stage="review_fix",
+            trace_id=trace_id,
+            response_model=PatchOutcome,
+        )
+        total_tokens += tokens_fix
+        tool_calls_count += calls_fix
+        if isinstance(patch_model, PatchOutcome):
+            patch = patch_model
+
+        # --- Hard Programmatic Verification Gate ---
+        _notify("Running deterministic verification gate on review-fix patch...")
+        verification = await verify_worktree(
+            worktree_path=worktree_path,
+            sandbox=sandbox,
+            tools=tools,
+            repro_test_file=None,
+            max_diff_lines=config.MAX_DIFF_LINES,
+            base_ref="HEAD",
+        )
+
+        elapsed = time.monotonic() - start_time
+        next_round = review.existing_agent_push_count + 1
+
+        if verification.passed:
+            if not dry_run:
+                _notify(f"Verification passed! Pushing review-fix round {next_round}...")
+                commit_msg = (
+                    f"fix(review): address audit feedback on PR #{review.pr_number} "
+                    f"{AGENT_REVIEW_FIX_MARKER}"
+                )
+                await sandbox.commit_and_push(
+                    commit_msg,
+                    branch_name=review.head_branch,
+                    push_token=push_token,
+                )
+                if gh is not None:
+                    effective_patch = patch or PatchOutcome(
+                        fix_summary=f"Addressed review #{review.review_id} findings.",
+                        modified_files=[],
+                        root_cause_explanation="Applied requested audit fixes.",
+                        verification_notes="Passed programmatic verification gate.",
+                    )
+                    for comment in review.inline_comments:
+                        try:
+                            await gh.reply_to_review_comment(
+                                review.owner,
+                                review.repo,
+                                review.pr_number,
+                                comment.comment_id,
+                                (
+                                    f"Addressed in automated review-fix round {next_round}: "
+                                    f"{effective_patch.fix_summary} (`pytest` and `ruff` verified)."
+                                ),
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to reply to review comment %d on PR #%d: %s",
+                                comment.comment_id,
+                                review.pr_number,
+                                exc,
+                            )
+
+                    await gh.post_issue_comment(
+                        review.owner,
+                        review.repo,
+                        review.pr_number,
+                        _format_review_fix_summary_comment(
+                            review,
+                            effective_patch,
+                            verification,
+                            round_number=next_round,
+                            max_rounds=config.MAX_REVIEW_ROUNDS,
+                            total_tokens=total_tokens,
+                            tool_calls_count=tool_calls_count,
+                            elapsed_seconds=elapsed,
+                            trace_id=trace_id,
+                        ),
+                    )
+            return ResolutionResult(
+                mode="review_fix",
+                target_number=review.pr_number,
+                success=True,
+                branch_name=review.head_branch,
+                pr_url=pr_url,
+                patch=patch,
+                verification=verification,
+                total_tokens=total_tokens,
+                tool_calls_count=tool_calls_count,
+                elapsed_seconds=elapsed,
+            )
+
+        if not dry_run and gh is not None:
+            await gh.post_issue_comment(
+                review.owner,
+                review.repo,
+                review.pr_number,
+                _format_failure_comment(
+                    f"PR #{review.pr_number}",
+                    "Review-Fix Verification Gate",
+                    verification.failure_reasons,
+                    trace_id,
+                ),
+            )
+
+        return ResolutionResult(
+            mode="review_fix",
+            target_number=review.pr_number,
+            success=False,
+            branch_name=review.head_branch,
+            pr_url=pr_url,
             patch=patch,
             verification=verification,
             total_tokens=total_tokens,
