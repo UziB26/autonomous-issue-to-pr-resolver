@@ -59,7 +59,7 @@ class LLMResponse(BaseModel):
         """Convert response to an OpenAI chat message dict, preserving reasoning_content."""
         msg: dict[str, Any] = {
             "role": "assistant",
-            "content": self.content or ("" if self.tool_calls else None),
+            "content": self.content or "",
         }
         if self.tool_calls:
             msg["tool_calls"] = [

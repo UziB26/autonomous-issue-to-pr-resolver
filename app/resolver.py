@@ -403,6 +403,9 @@ async def _collect_self_heal_diagnostics(
             sections.append(
                 f"### Pytest Failure Output (`{target}`)\n```\n{pytest_out[:1800]}\n```"
             )
+    if any("Diff too large" in r for r in report.failure_reasons):
+        diff_out = await tools.get_git_diff()
+        sections.append(f"### Current Cumulative Diff\n```\n{diff_out[:1500]}\n```")
     sections.append(
         "Use `apply_search_replace`, `get_git_diff`, `run_pytest`, and `run_ruff` until all "
         "checks pass, then return the updated `PatchOutcome` JSON object."
