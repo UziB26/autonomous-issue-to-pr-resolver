@@ -44,6 +44,7 @@ PATCH_TOOLS = {
     "apply_search_replace",
     "run_pytest",
     "run_ruff",
+    "get_git_diff",
 }
 
 REVIEW_FIX_TOOLS = {
@@ -54,7 +55,10 @@ REVIEW_FIX_TOOLS = {
     "create_test_file",
     "run_pytest",
     "run_ruff",
+    "get_git_diff",
 }
+
+MAX_PRESEED_FILES = 120
 
 
 def _file_contains_assert(file_path: Path) -> bool:
@@ -68,7 +72,23 @@ def _file_contains_assert(file_path: Path) -> bool:
     return any(isinstance(node, ast.Assert) for node in ast.walk(tree))
 
 
-def _format_issue_prompt(issue: IssueContext) -> str:
+async def _build_repo_tree_snippet(
+    tools: SandboxToolRegistry,
+    max_files: int = MAX_PRESEED_FILES,
+) -> str:
+    """Return a bounded file tree listing to pre-seed prompts and save exploration turns."""
+    raw = await tools.list_files(".")
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if not lines or lines == ["(no files found)"]:
+        return "(no files found)"
+    if len(lines) <= max_files:
+        return "\n".join(lines)
+    omitted = len(lines) - max_files
+    tail = f"... ({omitted} more files; use list_files/search_symbol)"
+    return "\n".join([*lines[:max_files], tail])
+
+
+def _format_issue_prompt(issue: IssueContext, repo_tree: str | None = None) -> str:
     parts = [
         f"Issue #{issue.issue_number}: {issue.title}",
         f"Repository: {issue.owner}/{issue.repo}",
@@ -78,10 +98,12 @@ def _format_issue_prompt(issue: IssueContext) -> str:
     parts.append("\n### Description\n" + (issue.body or "(no description provided)"))
     if issue.comments:
         parts.append("\n### Comments\n" + "\n\n".join(issue.comments))
+    if repo_tree:
+        parts.append(f"\n### Repository File Tree\n```\n{repo_tree}\n```")
     return "\n".join(parts)
 
 
-def _format_review_prompt(review: PRReviewContext) -> str:
+def _format_review_prompt(review: PRReviewContext, repo_tree: str | None = None) -> str:
     parts = [
         f"Pull Request #{review.pr_number}: {review.pr_title}",
         f"Repository: {review.owner}/{review.repo}",
@@ -99,18 +121,21 @@ def _format_review_prompt(review: PRReviewContext) -> str:
                 f"\n#### Finding (comment_id={comment.comment_id}) at `{loc}` "
                 f"by @{comment.author}\n{comment.body}"
             )
+    if repo_tree:
+        parts.append(f"\n### Repository File Tree\n```\n{repo_tree}\n```")
     return "\n".join(parts)
 
 
 def _build_repro_system_prompt() -> str:
     return (
         "You are an autonomous software engineer executing Stage 1: Reproduce & Localize.\n"
+        "The repository file tree is already provided in the user prompt—jump directly to "
+        "`read_file_lines` or `search_symbol` without wasting a turn calling `list_files`.\n"
         "Your ONLY goal in this stage is to:\n"
-        "1. Explore the repository with `list_files`, `search_symbol`, and `read_file_lines`.\n"
-        "2. Identify the root cause of the reported bug.\n"
-        "3. Write a minimal pytest reproduction test under `tests/` via `create_test_file`.\n"
+        "1. Read the relevant source and test files to identify the root cause.\n"
+        "2. Write a minimal pytest reproduction test under `tests/` via `create_test_file`.\n"
         "   The test MUST use explicit `assert` statements that expose the bug.\n"
-        "4. Run `run_pytest` on the reproduction test and confirm it FAILS on base code.\n"
+        "3. Run `run_pytest` on the reproduction test and confirm it FAILS on base code.\n"
         "Do NOT modify production source files in this stage.\n\n"
         "Once you have confirmed the reproduction test fails (or cannot be reproduced), "
         "respond with ONLY a single ```json object populated with real values for these exact "
@@ -138,7 +163,8 @@ def _build_patch_system_prompt(repro: ReproductionResult) -> str:
         "2. You are STRICTLY FORBIDDEN from weakening or deleting the reproduction test.\n"
         "3. Never touch protected files (.env*, .git/**, .github/workflows/**, "
         "pyproject.toml, uv.lock).\n"
-        "4. Run `run_pytest` on the reproduction test and full `tests/`, plus `run_ruff` on `.`.\n"
+        "4. Run `run_pytest` on the reproduction test and full `tests/`, `run_ruff` on `.`, "
+        "and use `get_git_diff` if you want to verify your cumulative diff is minimal.\n"
         "5. Keep the diff small, clean, and well-typed.\n\n"
         "When tests and ruff pass, respond with ONLY a single ```json object populated with "
         "real values for these exact keys (do NOT return a JSON Schema):\n"
@@ -165,7 +191,8 @@ def _build_review_fix_system_prompt() -> str:
         "`create_test_file` (with explicit `assert` statements).\n"
         "4. Never weaken or delete existing regression tests, and never touch protected files "
         "(.env*, .git/**, .github/workflows/**, pyproject.toml, uv.lock).\n"
-        "5. Run `run_pytest` on `tests/` and `run_ruff` on `.` until both exit 0.\n\n"
+        "5. Run `run_pytest` on `tests/` and `run_ruff` on `.` until both exit 0, and use "
+        "`get_git_diff` to confirm your diff stays tight.\n\n"
         "When all tests and ruff pass, respond with ONLY a single ```json object populated with "
         "real values for these exact keys (do NOT return a JSON Schema):\n"
         "```json\n"
@@ -354,6 +381,94 @@ async def verify_worktree(
     )
 
 
+async def _collect_self_heal_diagnostics(
+    tools: SandboxToolRegistry,
+    report: VerificationGateReport,
+    repro_test_file: str | None,
+) -> str:
+    """Gather concise deterministic diagnostics for a bounded Stage 3 self-heal turn."""
+    sections = [
+        "The programmatic Stage 3 verification gate FAILED. Fix EVERY failure below without "
+        "weakening tests or modifying protected files:\n",
+        "### Failure Reasons\n" + "\n".join(f"- {r}" for r in report.failure_reasons),
+    ]
+    if not report.ruff_clean:
+        _, ruff_out = await tools.run_ruff_raw(".")
+        if ruff_out.strip():
+            sections.append(f"### Ruff Diagnostics\n```\n{ruff_out[:1800]}\n```")
+    if not report.full_suite_passed or (repro_test_file and not report.repro_test_passed):
+        target = repro_test_file if (repro_test_file and not report.repro_test_passed) else "tests/"
+        _, pytest_out = await tools.run_pytest_raw(target)
+        if pytest_out.strip():
+            sections.append(
+                f"### Pytest Failure Output (`{target}`)\n```\n{pytest_out[:1800]}\n```"
+            )
+    sections.append(
+        "Use `apply_search_replace`, `get_git_diff`, `run_pytest`, and `run_ruff` until all "
+        "checks pass, then return the updated `PatchOutcome` JSON object."
+    )
+    return "\n\n".join(sections)
+
+
+async def _attempt_self_heal(
+    *,
+    worktree_path: Path,
+    sandbox: WorktreeSandbox,
+    tools: SandboxToolRegistry,
+    llm_client: AsyncLLMClient,
+    messages: list[dict[str, Any]],
+    allowed_tools: set[str],
+    base_stage: str,
+    trace_id: str,
+    repro_test_file: str | None,
+    config: Settings,
+    verification: VerificationGateReport,
+    patch: PatchOutcome | None,
+    notify: Callable[[str], None],
+    base_ref: str = "HEAD",
+) -> tuple[VerificationGateReport, PatchOutcome | None, int, int]:
+    """Run up to MAX_SELF_HEAL_ATTEMPTS bounded recovery passes when Stage 3 fails."""
+    extra_tokens = 0
+    extra_calls = 0
+    current_report = verification
+    current_patch = patch
+
+    for attempt in range(1, config.MAX_SELF_HEAL_ATTEMPTS + 1):
+        if current_report.passed:
+            break
+        notify(
+            f"Verification gate failed; running automatic self-heal "
+            f"({attempt}/{config.MAX_SELF_HEAL_ATTEMPTS})..."
+        )
+        diag_prompt = await _collect_self_heal_diagnostics(tools, current_report, repro_test_file)
+        messages.append({"role": "user", "content": diag_prompt})
+        healed_model, tokens_h, calls_h = await _run_agent_loop(
+            llm_client=llm_client,
+            tools=tools,
+            messages=messages,
+            allowed_tools=allowed_tools,
+            max_iterations=min(4, config.MAX_PATCH_ITERATIONS),
+            stage=f"{base_stage}:self_heal",
+            trace_id=trace_id,
+            response_model=PatchOutcome,
+        )
+        extra_tokens += tokens_h
+        extra_calls += calls_h
+        if isinstance(healed_model, PatchOutcome):
+            current_patch = healed_model
+
+        current_report = await verify_worktree(
+            worktree_path=worktree_path,
+            sandbox=sandbox,
+            tools=tools,
+            repro_test_file=repro_test_file,
+            max_diff_lines=config.MAX_DIFF_LINES,
+            base_ref=base_ref,
+        )
+
+    return current_report, current_patch, extra_tokens, extra_calls
+
+
 def _format_pr_body(
     issue: IssueContext,
     repro: ReproductionResult,
@@ -479,9 +594,10 @@ async def resolve_issue(
 
         # --- Stage 1: Reproduce & Localize ---
         _notify("Stage 1/3: Reproducing issue & writing failing test...")
+        repo_tree = await _build_repo_tree_snippet(tools)
         repro_messages: list[dict[str, Any]] = [
             {"role": "system", "content": _build_repro_system_prompt()},
-            {"role": "user", "content": _format_issue_prompt(issue)},
+            {"role": "user", "content": _format_issue_prompt(issue, repo_tree=repo_tree)},
         ]
         repro_model, tokens_1, calls_1 = await _run_agent_loop(
             llm_client=client,
@@ -602,7 +718,7 @@ async def resolve_issue(
         if isinstance(patch_model, PatchOutcome):
             patch = patch_model
 
-        # --- Stage 3: Hard Programmatic Verification Gate ---
+        # --- Stage 3: Hard Programmatic Verification Gate (+ optional self-heal) ---
         _notify("Stage 3/3: Running deterministic verification gate...")
         verification = await verify_worktree(
             worktree_path=worktree_path,
@@ -611,6 +727,24 @@ async def resolve_issue(
             repro_test_file=reproduction.repro_test_file,
             max_diff_lines=config.MAX_DIFF_LINES,
         )
+        if not verification.passed and config.MAX_SELF_HEAL_ATTEMPTS > 0:
+            verification, patch, heal_tokens, heal_calls = await _attempt_self_heal(
+                worktree_path=worktree_path,
+                sandbox=sandbox,
+                tools=tools,
+                llm_client=client,
+                messages=patch_messages,
+                allowed_tools=PATCH_TOOLS,
+                base_stage="patch",
+                trace_id=trace_id,
+                repro_test_file=reproduction.repro_test_file,
+                config=config,
+                verification=verification,
+                patch=patch,
+                notify=_notify,
+            )
+            total_tokens += heal_tokens
+            tool_calls_count += heal_calls
 
         elapsed = time.monotonic() - start_time
 
@@ -779,9 +913,10 @@ async def address_pr_review(
             f"Addressing {len(review.inline_comments)} audit finding(s) "
             f"on PR #{review.pr_number}..."
         )
+        repo_tree = await _build_repo_tree_snippet(tools)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": _build_review_fix_system_prompt()},
-            {"role": "user", "content": _format_review_prompt(review)},
+            {"role": "user", "content": _format_review_prompt(review, repo_tree=repo_tree)},
         ]
         patch_model, tokens_fix, calls_fix = await _run_agent_loop(
             llm_client=client,
@@ -798,7 +933,7 @@ async def address_pr_review(
         if isinstance(patch_model, PatchOutcome):
             patch = patch_model
 
-        # --- Hard Programmatic Verification Gate ---
+        # --- Hard Programmatic Verification Gate (+ optional self-heal) ---
         _notify("Running deterministic verification gate on review-fix patch...")
         verification = await verify_worktree(
             worktree_path=worktree_path,
@@ -808,6 +943,25 @@ async def address_pr_review(
             max_diff_lines=config.MAX_DIFF_LINES,
             base_ref="HEAD",
         )
+        if not verification.passed and config.MAX_SELF_HEAL_ATTEMPTS > 0:
+            verification, patch, heal_tokens, heal_calls = await _attempt_self_heal(
+                worktree_path=worktree_path,
+                sandbox=sandbox,
+                tools=tools,
+                llm_client=client,
+                messages=messages,
+                allowed_tools=REVIEW_FIX_TOOLS,
+                base_stage="review_fix",
+                trace_id=trace_id,
+                repro_test_file=None,
+                config=config,
+                verification=verification,
+                patch=patch,
+                notify=_notify,
+                base_ref="HEAD",
+            )
+            total_tokens += heal_tokens
+            tool_calls_count += heal_calls
 
         elapsed = time.monotonic() - start_time
         next_round = review.existing_agent_push_count + 1

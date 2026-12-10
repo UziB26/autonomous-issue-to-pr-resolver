@@ -9,15 +9,17 @@ This document explains the internal design, Maker-Checker integration with [`Aut
 Every issue resolution executes inside a fresh `WorktreeSandbox(checkout_existing_branch=False)` with a shared `trace_id` UUID.
 
 1. **Stage 1 — Reproduce & Localize (`stage="reproduce"`)**:
+   - Pre-seeds the initial user prompt with the repository file tree (capped at 120 files) so the agent jumps straight to reading relevant modules instead of wasting a turn on `list_files`.
    - Allowed tools: `list_files`, `search_symbol`, `read_file_lines`, `create_test_file`, `run_pytest` (`apply_search_replace` is disabled).
    - Emits `ReproductionResult`.
    - Python independently verifies `confirmed_failing_on_base == True`, AST presence of `assert` in `repro_test_file`, and non-zero `pytest` exit code on base. Aborts cleanly without opening a PR if reproduction fails.
 2. **Stage 2 — Patch & Iterate (`stage="patch"`)**:
    - Adds `repro_test_file` to `SandboxToolRegistry.read_only_paths` so the agent is programmatically blocked from weakening or deleting assertions.
-   - Allowed tools: `list_files`, `search_symbol`, `read_file_lines`, `apply_search_replace`, `run_pytest`, `run_ruff`.
+   - Allowed tools: `list_files`, `search_symbol`, `read_file_lines`, `apply_search_replace`, `run_pytest`, `run_ruff`, `get_git_diff`.
    - Emits `PatchOutcome`.
-3. **Stage 3 — Hard Programmatic Verification Gate (`verify_worktree`)**:
+3. **Stage 3 — Hard Programmatic Verification Gate (`verify_worktree`) + Bounded Self-Heal**:
    - Runs `pytest <repro_test_file>`, full `pytest tests/`, `ruff check .`, `sandbox.get_diff_stats("HEAD")` (`0 < diff_line_count <= MAX_DIFF_LINES`), protected-path check, and AST `assert` check.
+   - If the gate fails and `MAX_SELF_HEAL_ATTEMPTS > 0` (default `1`), feeds exact deterministic failure diagnostics (`ruff` / `pytest` output + `failure_reasons`) back to the agent (`stage="patch:self_heal"`, with the reproduction test still locked read-only) for a bounded recovery pass, then re-runs `verify_worktree` independently before deciding pass/fail.
 4. **Stage 4 — Push & Open PR**:
    - Commits and pushes `fix/issue-<num>` using `Settings.effective_github_token` (`RESOLVER_GITHUB_TOKEN` falling back to `GITHUB_TOKEN`), opens a PR with `Closes #<num>` and telemetry, and applies `AUDITOR_PR_LABEL` (`agent-pr`) so `Autonomous_PR_Auditor` triggers automatically.
    - If blocked, skips push/PR and posts a transparent diagnostic issue comment.
@@ -36,9 +38,9 @@ When [`Autonomous_PR_Auditor`](https://github.com/UziB26/Autonomous_PR_Auditor) 
    - When reached, it halts immediately and posts a human-handoff escalation comment on the PR, preventing infinite Resolver ↔ Auditor loops.
 3. **Existing PR Branch Worktree**:
    - Opens `WorktreeSandbox(..., branch_name=review.head_branch, checkout_existing_branch=True)`, which runs `git fetch origin <branch>` and checks out `origin/<branch>` onto a local tracking branch inside the temporary worktree.
-4. **Review-Fix + Verification Gate + Inline Replies**:
-   - Agent addresses inline findings (and optional `Suggested Tests` gaps) using `REVIEW_FIX_TOOLS` (`stage="review_fix"`).
-   - `verify_worktree(..., repro_test_file=None)` independently enforces full `pytest`, `ruff check .`, diff size `<= MAX_DIFF_LINES`, and zero protected-file edits.
+4. **Review-Fix + Verification Gate + Bounded Self-Heal + Inline Replies**:
+   - Pre-seeds the prompt with the repository file tree and lets the agent address inline findings (and optional `Suggested Tests` gaps) using `REVIEW_FIX_TOOLS` (including `get_git_diff`, `stage="review_fix"`).
+   - `verify_worktree(..., repro_test_file=None)` independently enforces full `pytest`, `ruff check .`, diff size `<= MAX_DIFF_LINES`, and zero protected-file edits, with up to `MAX_SELF_HEAL_ATTEMPTS` automatic `review_fix:self_heal` recovery before blocking.
    - On pass: commits with `[agent-review-fix]`, pushes via `RESOLVER_GITHUB_TOKEN` (re-triggering `Autonomous_PR_Auditor`), replies to each inline comment via `POST /pulls/{pr}/comments/{id}/replies`, and posts a round summary comment.
 
 ---
@@ -59,6 +61,7 @@ When [`Autonomous_PR_Auditor`](https://github.com/UziB26/Autonomous_PR_Auditor) 
 - Protected paths always reject writes with `PermissionError`: `.env*`, `.git/**`, `.github/workflows/**`, `pyproject.toml`, and `uv.lock`.
 - `apply_search_replace` fails fast on 0 or >1 matches and writes atomically (`tempfile.mkstemp` + `os.replace`).
 - `create_test_file` enforces `tests/*.py` and AST validation via `ast.parse`.
+- `get_git_diff` lets the agent inspect its cumulative diff against `HEAD` (plus newly created untracked files, excluding transient caches) and path-jails any optional `file_path` filter.
 
 ### Webhook Authentication (`app/main.py`)
 

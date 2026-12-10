@@ -40,6 +40,7 @@ All settings are loaded via Pydantic v2 `BaseSettings` ([`app/config.py`](../app
 | `WORKTREE_BASE_DIR` | `Path` | `/tmp/issue-resolver-worktrees` | Directory where temporary git worktrees are created and cleaned up. |
 | `MAX_REPRO_ITERATIONS` | `int` | `5` | Maximum LLM tool-calling iterations in Stage 1 (`reproduce`). |
 | `MAX_PATCH_ITERATIONS` | `int` | `8` | Maximum LLM tool-calling iterations in Stage 2 (`patch`) and `review_fix`. |
+| `MAX_SELF_HEAL_ATTEMPTS` | `int` (0–3) | `1` | Bounded Stage 3 self-heal recovery passes when verification fails (e.g. minor `ruff` or test errors); set `0` to disable. |
 | `MAX_DIFF_LINES` | `int` | `300` | Maximum added + deleted lines (including new files) permitted by the verification gate. |
 | `TEST_TIMEOUT_SECONDS` | `int` | `45` | Subprocess timeout in seconds for `run_pytest` and `run_ruff`. |
 
@@ -61,7 +62,7 @@ When `LLM_PROVIDER=auto`, the resolver selects **`spark`** if **any** of the fol
 - `LLM_STREAM=auto` → `True` (keeps Entra App Proxy connections alive via SSE)
 - Per-request Spark telemetry headers:
   - `X-Elenjical-Client: issue-resolver`
-  - `X-Elenjical-Prompt: issue-resolver:<stage>` (`reproduce`, `patch`, `review_fix`, `*:repair`)
+  - `X-Elenjical-Prompt: issue-resolver:<stage>` (`reproduce`, `patch`, `patch:self_heal`, `review_fix`, `review_fix:self_heal`, `*:repair`)
   - `X-Elenjical-Prompt-Version: 1.0.0`
   - `X-Elenjical-Trace: <shared_uuid>`
 

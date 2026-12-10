@@ -211,3 +211,49 @@ async def test_read_line_cap_dispatch_errors_and_pytest_timeout(tmp_path: Path) 
     rc, output = await registry.run_pytest_raw("tests/test_slow.py")
     assert rc == 124
     assert "timed out" in output
+
+
+async def test_get_git_diff_tracks_edits_new_files_scoping_and_jail(tmp_path: Path) -> None:
+    wt = _setup_worktree(tmp_path)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=wt,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=wt,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "commit", "-m", "base"], cwd=wt, check=True, capture_output=True)
+
+    registry = SandboxToolRegistry(wt)
+    assert await registry.get_git_diff() == "(no changes against HEAD)"
+
+    # Edit a tracked file and add a new test file
+    await registry.apply_search_replace(
+        "src/math_ops.py",
+        "def inc(x: int) -> int:\n    return x + 1",
+        "def inc(x: int) -> int:\n    return x + 2",
+    )
+    await registry.create_test_file(
+        "tests/test_new_diff.py",
+        "def test_ok() -> None:\n    assert True\n",
+    )
+
+    full_diff = await registry.dispatch("get_git_diff", {})
+    assert "return x + 2" in full_diff
+    assert "--- New untracked files ---" in full_diff
+    assert "tests/test_new_diff.py (2 lines)" in full_diff
+
+    scoped = await registry.get_git_diff("src/math_ops.py")
+    assert "return x + 2" in scoped
+    assert "test_new_diff.py" not in scoped
+
+    with pytest.raises(PermissionError):
+        await registry.get_git_diff("../outside.txt")
+
+    tool_names = {t["function"]["name"] for t in registry.openai_tool_schemas()}
+    assert "get_git_diff" in tool_names

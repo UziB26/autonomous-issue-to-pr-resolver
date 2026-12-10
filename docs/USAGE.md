@@ -133,4 +133,4 @@ Set **Payload URL** to `https://<your-host>/webhook/github`, **Content type** to
 | `GITHUB_WEBHOOK_SECRET is not configured` (HTTP 500) | Set `GITHUB_WEBHOOK_SECRET` in `.env` before starting `uvicorn`. |
 | `Invalid X-Hub-Signature-256 signature` (HTTP 401) | Confirm the webhook secret matches `GITHUB_WEBHOOK_SECRET` and Content-Type is `application/json`. |
 | Stage 1 aborts ("did not confirm a failing reproduction test on base") | Add concrete reproduction steps or a stack trace to the issue and re-apply `agent-fix`. |
-| Stage 3 blocks push ("Ruff lint check failed" or "Diff too large") | Check the diagnostic comment on the issue/PR; increase `MAX_PATCH_ITERATIONS` or `MAX_DIFF_LINES` if legitimately needed. |
+| Stage 3 blocks push ("Ruff lint check failed" or "Diff too large") | The resolver automatically attempts up to `MAX_SELF_HEAL_ATTEMPTS` (default `1`) recovery pass with full diagnostics before blocking. If still blocked, check the diagnostic comment on the issue/PR and increase `MAX_PATCH_ITERATIONS`, `MAX_SELF_HEAL_ATTEMPTS`, or `MAX_DIFF_LINES` if legitimately needed. |

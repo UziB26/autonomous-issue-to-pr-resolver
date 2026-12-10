@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     WORKTREE_BASE_DIR: Path = Path("/tmp/issue-resolver-worktrees")
     MAX_REPRO_ITERATIONS: int = 5
     MAX_PATCH_ITERATIONS: int = 8
+    MAX_SELF_HEAL_ATTEMPTS: int = Field(default=1, ge=0, le=3)
     MAX_DIFF_LINES: int = 300
     TEST_TIMEOUT_SECONDS: int = 45
 

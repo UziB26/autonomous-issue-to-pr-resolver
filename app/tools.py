@@ -341,6 +341,54 @@ class SandboxToolRegistry:
         rc, output = await self.run_ruff_raw(target)
         return f"exit_code={rc}\n{output}"
 
+    async def get_git_diff(self, file_path: str | None = None) -> str:
+        """Return the cumulative git diff against HEAD plus any new untracked files."""
+        cmd = ["git", "diff", "HEAD"]
+        untracked_cmd = ["git", "ls-files", "--others", "--exclude-standard"]
+        if file_path:
+            target = self.resolve_jailed_path(file_path)
+            rel_posix = target.relative_to(self.worktree_root).as_posix()
+            cmd.extend(["--", rel_posix])
+            untracked_cmd.extend(["--", rel_posix])
+
+        rc, diff_out = await self._run_subprocess(cmd, timeout=15)
+        if rc != 0:
+            raise OSError(f"git diff failed (exit_code={rc}): {diff_out}")
+
+        rc_u, untracked_out = await self._run_subprocess(untracked_cmd, timeout=15)
+        ignored_parts = {".venv", ".pytest_cache", ".ruff_cache", "__pycache__"}
+        untracked_files: list[str] = []
+        if rc_u == 0:
+            for line in untracked_out.splitlines():
+                rel = line.strip()
+                if (
+                    rel
+                    and not any(part in ignored_parts for part in Path(rel).parts)
+                    and not rel.endswith((".pyc", ".pyo"))
+                ):
+                    untracked_files.append(rel)
+
+        sections: list[str] = []
+        if diff_out.strip():
+            sections.append(diff_out.strip())
+        if untracked_files:
+            untracked_lines = ["--- New untracked files ---"]
+            for rel in sorted(untracked_files):
+                try:
+                    n_lines = len(
+                        (self.worktree_root / rel)
+                        .read_text(encoding="utf-8", errors="replace")
+                        .splitlines()
+                    )
+                    untracked_lines.append(f"+ {rel} ({n_lines} lines)")
+                except OSError:
+                    untracked_lines.append(f"+ {rel}")
+            sections.append("\n".join(untracked_lines))
+
+        if not sections:
+            return "(no changes against HEAD)"
+        return _truncate_output("\n\n".join(sections))
+
     def openai_tool_schemas(self, allowed_tools: set[str] | None = None) -> list[dict[str, Any]]:
         """Return OpenAI-compatible function tool definitions."""
         all_tools: list[dict[str, Any]] = [
@@ -476,6 +524,26 @@ class SandboxToolRegistry:
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_git_diff",
+                    "description": (
+                        "Inspect the current cumulative git diff against HEAD "
+                        "(plus newly created untracked files) before finalizing."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_path": {
+                                "type": "string",
+                                "description": "Optional relative file path to scope the diff.",
+                            },
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+            },
         ]
 
         if allowed_tools is None:
@@ -492,6 +560,7 @@ class SandboxToolRegistry:
             "create_test_file": self.create_test_file,
             "run_pytest": self.run_pytest,
             "run_ruff": self.run_ruff,
+            "get_git_diff": self.get_git_diff,
         }
         handler = handlers.get(name)
         if handler is None:

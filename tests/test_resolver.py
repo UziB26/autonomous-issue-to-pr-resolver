@@ -80,6 +80,7 @@ class ScriptedLLMClient:
     def __init__(self, script: list[LLMResponse]) -> None:
         self._script = list(script)
         self.calls: list[str] = []
+        self.seen_messages: list[list[dict[str, Any]]] = []
 
     async def chat_completion(
         self,
@@ -93,6 +94,7 @@ class ScriptedLLMClient:
         stream: bool | None = None,
     ) -> LLMResponse:
         self.calls.append(stage)
+        self.seen_messages.append([dict(m) for m in messages])
         return self._script.pop(0)
 
     async def parse_structured(
@@ -157,6 +159,7 @@ def _make_settings(
     tmp_path: Path,
     max_diff_lines: int = 300,
     max_review_rounds: int = 2,
+    max_self_heal_attempts: int = 0,
 ) -> Settings:
     return Settings(
         _env_file=None,  # type: ignore[call-arg]
@@ -167,6 +170,7 @@ def _make_settings(
         WORKTREE_BASE_DIR=tmp_path / "worktrees",
         MAX_REPRO_ITERATIONS=4,
         MAX_PATCH_ITERATIONS=4,
+        MAX_SELF_HEAL_ATTEMPTS=max_self_heal_attempts,
         MAX_DIFF_LINES=max_diff_lines,
         MAX_REVIEW_ROUNDS=max_review_rounds,
         TEST_TIMEOUT_SECONDS=30,
@@ -1121,3 +1125,165 @@ def test_cli_remote_detection_and_typer_commands(
     )
     assert res_local.exit_code == 1
     assert "FAILED / BLOCKED" in res_local.stdout
+
+
+async def test_stage1_preseed_and_stage3_self_heal_recovers_ruff_failure(tmp_path: Path) -> None:
+    repo_dir = _create_buggy_repo(tmp_path)
+    settings = _make_settings(repo_dir, tmp_path, max_self_heal_attempts=1)
+
+    patch_json = json.dumps(
+        {
+            "fix_summary": "Guard against zero divisor",
+            "modified_files": ["calc.py"],
+            "root_cause_explanation": "Missing zero check",
+            "verification_notes": "Cleaned unused import during self-heal",
+        }
+    )
+    script = [
+        *_repro_stage_responses(),
+        # Stage 2 introduces an unused import (`import os`) -> Stage 3 fails ruff!
+        LLMResponse(
+            tool_calls=[
+                ToolCall(
+                    id="p1",
+                    name="apply_search_replace",
+                    arguments=json.dumps(
+                        {
+                            "file_path": "calc.py",
+                            "old_str": "def divide(a: float, b: float) -> float:\n    return a / b",
+                            "new_str": (
+                                "import os\n\n\n"
+                                "def divide(a: float, b: float) -> float:\n"
+                                "    if b == 0:\n"
+                                "        raise ValueError('Cannot divide by zero')\n"
+                                "    return a / b"
+                            ),
+                        }
+                    ),
+                )
+            ],
+            total_tokens=90,
+        ),
+        LLMResponse(content=f"```json\n{patch_json}\n```", total_tokens=30),
+        # Automatic Stage 3 self-heal removes `import os` and inspects diff!
+        LLMResponse(
+            tool_calls=[
+                ToolCall(
+                    id="h1",
+                    name="apply_search_replace",
+                    arguments=json.dumps(
+                        {
+                            "file_path": "calc.py",
+                            "old_str": "import os\n\n\ndef divide",
+                            "new_str": "def divide",
+                        }
+                    ),
+                ),
+                ToolCall(id="h2", name="get_git_diff", arguments="{}"),
+            ],
+            total_tokens=60,
+        ),
+        LLMResponse(content=f"```json\n{patch_json}\n```", total_tokens=25),
+    ]
+
+    llm = ScriptedLLMClient(script)
+    result = await resolve_issue(
+        _sample_issue(),
+        settings,
+        dry_run=True,
+        llm_client=llm,  # type: ignore[arg-type]
+    )
+
+    assert result.success is True
+    assert result.verification is not None
+    assert result.verification.passed is True
+    assert result.verification.ruff_clean is True
+    assert "patch:self_heal" in llm.calls
+
+    # Verify Stage 1 pre-seeded the repository file tree on Turn 0
+    stage1_user_prompt = llm.seen_messages[0][1]["content"]
+    assert "### Repository File Tree" in stage1_user_prompt
+    assert "calc.py" in stage1_user_prompt
+    assert "tests/test_calc.py" in stage1_user_prompt
+
+    # Verify self-heal prompt included exact ruff diagnostic output
+    heal_idx = llm.calls.index("patch:self_heal")
+    heal_user_msg = llm.seen_messages[heal_idx][-1]["content"]
+    assert "Ruff Diagnostics" in heal_user_msg
+    assert "F401" in heal_user_msg
+
+
+async def test_stage3_self_heal_still_blocks_if_unfixed(tmp_path: Path) -> None:
+    repo_dir = _create_buggy_repo(tmp_path)
+    settings = _make_settings(repo_dir, tmp_path, max_self_heal_attempts=1)
+
+    patch_json = json.dumps(
+        {
+            "fix_summary": "Still has lint error",
+            "modified_files": ["calc.py"],
+            "root_cause_explanation": "Missing zero check",
+            "verification_notes": "Unresolved",
+        }
+    )
+    script = [
+        *_repro_stage_responses(),
+        # Stage 2 introduces unused `import os`
+        LLMResponse(
+            tool_calls=[
+                ToolCall(
+                    id="p1",
+                    name="apply_search_replace",
+                    arguments=json.dumps(
+                        {
+                            "file_path": "calc.py",
+                            "old_str": "def divide(a: float, b: float) -> float:\n    return a / b",
+                            "new_str": (
+                                "import os\n\n\n"
+                                "def divide(a: float, b: float) -> float:\n"
+                                "    if b == 0:\n"
+                                "        raise ValueError('Cannot divide by zero')\n"
+                                "    return a / b"
+                            ),
+                        }
+                    ),
+                )
+            ],
+            total_tokens=90,
+        ),
+        LLMResponse(content=f"```json\n{patch_json}\n```", total_tokens=30),
+        # Self-heal tries to tamper with locked repro test instead of fixing ruff -> still fails
+        LLMResponse(
+            tool_calls=[
+                ToolCall(
+                    id="h1",
+                    name="apply_search_replace",
+                    arguments=json.dumps(
+                        {
+                            "file_path": "tests/test_repro_issue_7.py",
+                            "old_str": "divide(10, 0)",
+                            "new_str": "divide(10, 2)",
+                        }
+                    ),
+                )
+            ],
+            total_tokens=40,
+        ),
+        LLMResponse(content=f"```json\n{patch_json}\n```", total_tokens=20),
+    ]
+
+    gh_mock = AsyncMock()
+    llm = ScriptedLLMClient(script)
+    result = await resolve_issue(
+        _sample_issue(),
+        settings,
+        dry_run=False,
+        llm_client=llm,  # type: ignore[arg-type]
+        github_client=gh_mock,
+    )
+
+    assert "patch:self_heal" in llm.calls
+    assert result.success is False
+    assert result.verification is not None
+    assert result.verification.ruff_clean is False
+    gh_mock.create_pull_request.assert_not_called()
+    gh_mock.post_issue_comment.assert_awaited_once()
