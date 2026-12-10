@@ -20,8 +20,9 @@ Every issue resolution executes inside a fresh `WorktreeSandbox(checkout_existin
 3. **Stage 3 — Hard Programmatic Verification Gate (`verify_worktree`) + Bounded Self-Heal**:
    - Runs `pytest <repro_test_file>`, full `pytest tests/`, `ruff check .`, `sandbox.get_diff_stats("HEAD")` (`0 < diff_line_count <= MAX_DIFF_LINES`), protected-path check, and AST `assert` check.
    - If the gate fails and `MAX_SELF_HEAL_ATTEMPTS > 0` (default `1`), feeds exact deterministic failure diagnostics (`ruff` / `pytest` output + `failure_reasons`) back to the agent (`stage="patch:self_heal"`, with the reproduction test still locked read-only) for a bounded recovery pass, then re-runs `verify_worktree` independently before deciding pass/fail.
-4. **Stage 4 — Push & Open PR**:
-   - Commits and pushes `fix/issue-<num>` using `Settings.effective_github_token` (`RESOLVER_GITHUB_TOKEN` falling back to `GITHUB_TOKEN`), opens a PR with `Closes #<num>` and telemetry, and applies `AUDITOR_PR_LABEL` (`agent-pr`) so `Autonomous_PR_Auditor` triggers automatically.
+4. **Stage 4 — Idempotent Push & Open/Update PR**:
+   - Commits and pushes `fix/issue-<num>` using `Settings.effective_github_token` (`RESOLVER_GITHUB_TOKEN` falling back to `GITHUB_TOKEN`), safely force-updating only `fix/issue-*` if a previous run left a diverged remote branch.
+   - Idempotently opens a new PR (or updates an existing open PR for `owner:fix/issue-<num>`, including HTTP 422 race recovery) with `Closes #<num>`, telemetry, and `AUDITOR_PR_LABEL` (`agent-pr`) so `Autonomous_PR_Auditor` triggers automatically.
    - If blocked, skips push/PR and posts a transparent diagnostic issue comment.
 
 ---
@@ -63,9 +64,11 @@ When [`Autonomous_PR_Auditor`](https://github.com/UziB26/Autonomous_PR_Auditor) 
 - `create_test_file` enforces `tests/*.py` and AST validation via `ast.parse`.
 - `get_git_diff` lets the agent inspect its cumulative diff against `HEAD` (plus newly created untracked files, excluding transient caches) and path-jails any optional `file_path` filter.
 
-### Webhook Authentication (`app/main.py`)
+### Webhook Authentication & Concurrency Coordination (`app/main.py`)
 
 - `POST /webhook/github` verifies `X-Hub-Signature-256` with `hmac.compare_digest` before routing `issues` or `pull_request_review` payloads.
+- `JobCoordinator` tracks active job keys (`issue:{owner}/{repo}#{num}`, `pr:{owner}/{repo}#{num}`) to drop duplicate bursts cleanly (`{"status": "duplicate"}`), serializes branch operations via per-branch `asyncio.Lock`s, and guarantees lock/key release in `finally:` blocks even on unhandled exceptions.
+- GitHub Actions workflows (`ci.yml`, `issue-resolve.yml`, `address-audit.yml`) define explicit `concurrency:` groups to prevent overlapping runs.
 
 ---
 

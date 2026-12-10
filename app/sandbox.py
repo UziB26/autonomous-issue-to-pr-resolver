@@ -270,6 +270,8 @@ class WorktreeSandbox:
         commit_message: str,
         branch_name: str | None = None,
         push_token: str = "",
+        *,
+        allow_force_push: bool = False,
     ) -> None:
         """Stage all non-.venv changes, commit, and push the branch to origin."""
         worktree = self._require_active_path()
@@ -315,5 +317,27 @@ class WorktreeSandbox:
             "origin",
             f"HEAD:refs/heads/{target_branch}",
         )
+        if (
+            rc != 0
+            and allow_force_push
+            and target_branch.startswith("fix/issue-")
+            and any(
+                hint in (stderr or stdout).lower()
+                for hint in ("non-fast-forward", "fetch first", "rejected")
+            )
+        ):
+            logger.info(
+                "Remote branch %s diverged from fresh fix branch; force-updating fix branch.",
+                target_branch,
+            )
+            rc, stdout, stderr = await run_git(
+                worktree,
+                *auth_args,
+                "push",
+                "--force",
+                "-u",
+                "origin",
+                f"HEAD:refs/heads/{target_branch}",
+            )
         if rc != 0:
             raise SandboxError(f"git push failed: {stderr or stdout}")

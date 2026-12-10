@@ -126,10 +126,11 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
   - `issues` (`action == "labeled"`, `label.name == TARGET_ISSUE_LABEL`) → queues `resolve_issue`
   - `pull_request_review` (`action == "submitted"`, `changes_requested` / auditor fallback on `AUDITOR_PR_LABEL` PRs) → queues `address_pr_review`
 
-**Option E — GitHub Actions (Maker-Checker Automation):**
+**Option E — GitHub Actions (CI + Maker-Checker Automation):**
 
-1. [`.github/workflows/issue-resolve.yml`](.github/workflows/issue-resolve.yml): Triggers on `issues: [labeled]` (`agent-fix`).
-2. [`.github/workflows/address-audit.yml`](.github/workflows/address-audit.yml): Triggers on `pull_request_review: [submitted]` (`changes_requested`) for `agent-pr` / `fix/issue-*` PRs.
+1. [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Runs `ruff check .` and `pytest -v` on every push to `main` and every Pull Request.
+2. [`.github/workflows/issue-resolve.yml`](.github/workflows/issue-resolve.yml): Triggers on `issues: [labeled]` (`agent-fix`) with per-issue concurrency serialization.
+3. [`.github/workflows/address-audit.yml`](.github/workflows/address-audit.yml): Triggers on `pull_request_review: [submitted]` (`changes_requested`) for `agent-pr` / `fix/issue-*` PRs with per-PR concurrency serialization.
 
 ---
 
@@ -140,6 +141,7 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 ├── .env.example
 ├── .github/
 │   └── workflows/
+│       ├── ci.yml                  # Lint + pytest on every push to main & PR
 │       ├── issue-resolve.yml       # Triggers on `issues: [labeled]` (`agent-fix`)
 │       └── address-audit.yml       # Triggers on `pull_request_review: [submitted]`
 ├── app/

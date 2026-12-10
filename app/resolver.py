@@ -760,6 +760,7 @@ async def resolve_issue(
                     commit_msg,
                     branch_name=branch_name,
                     push_token=push_token,
+                    allow_force_push=True,
                 )
                 if gh is not None:
                     base_branch = await gh.get_default_branch(issue.owner, issue.repo)

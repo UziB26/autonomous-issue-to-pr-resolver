@@ -78,12 +78,13 @@ uv run python cli.py local-bug \
 
 ---
 
-## 4. GitHub Actions: Maker-Checker Automation
+## 4. GitHub Actions: CI & Maker-Checker Automation
 
-The repository ships two coordinated GitHub Actions workflows:
+The repository ships three coordinated GitHub Actions workflows, each protected by `concurrency:` groups to prevent overlapping runs:
 
-1. **[`.github/workflows/issue-resolve.yml`](../.github/workflows/issue-resolve.yml)** — Runs `cli.py solve` when an issue is labeled `agent-fix`.
-2. **[`.github/workflows/address-audit.yml`](../.github/workflows/address-audit.yml)** — Runs `cli.py address-review` when a `pull_request_review` (`submitted`) requests changes on a PR labeled `agent-pr` (or branch `fix/issue-*`).
+1. **[`.github/workflows/ci.yml`](../.github/workflows/ci.yml)** — Runs `uv run ruff check .` and `uv run pytest -v` on every push to `main` and every Pull Request (`cancel-in-progress: true`).
+2. **[`.github/workflows/issue-resolve.yml`](../.github/workflows/issue-resolve.yml)** — Runs `cli.py solve` when an issue is labeled `agent-fix` (serialized per issue, `cancel-in-progress: false`).
+3. **[`.github/workflows/address-audit.yml`](../.github/workflows/address-audit.yml)** — Runs `cli.py address-review` when a `pull_request_review` (`submitted`) requests changes on a PR labeled `agent-pr` or branch `fix/issue-*` (serialized per PR, `cancel-in-progress: false`).
 
 ### Repository Setup Checklist
 
@@ -112,7 +113,7 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 | Method & Path | Response | Behavior |
 | --- | --- | --- |
 | `GET /health` | `200 OK` | Returns `{"status": "ok"}` |
-| `POST /webhook/github` | `202 Accepted` / `401` / `500` | Validates `X-Hub-Signature-256` with `hmac.compare_digest`. Routes `issues` (`labeled` + `TARGET_ISSUE_LABEL`) to `resolve_issue` and `pull_request_review` (`submitted` + `changes_requested` / auditor fallback on `AUDITOR_PR_LABEL` PRs) to `address_pr_review` via `BackgroundTasks`. |
+| `POST /webhook/github` | `202 Accepted` / `401` / `500` | Validates `X-Hub-Signature-256` with `hmac.compare_digest`. Deduplicates in-flight jobs per issue/PR (`{"status": "duplicate"}` if already running) and serializes per-branch operations via `JobCoordinator`. Routes `issues` (`labeled` + `TARGET_ISSUE_LABEL`) to `resolve_issue` and `pull_request_review` (`submitted` + `changes_requested` / auditor fallback on `AUDITOR_PR_LABEL` PRs) to `address_pr_review` via `BackgroundTasks`. |
 
 ### GitHub Webhook Events
 

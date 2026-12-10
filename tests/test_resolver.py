@@ -19,8 +19,8 @@ import cli as cli_module
 from app.config import Settings
 from app.github_client import AGENT_REVIEW_FIX_MARKER, GitHubClient, GitHubClientError
 from app.llm_client import LLMResponse, ToolCall
+from app.main import _handle_labeled_issue, coordinator, verify_github_signature
 from app.main import app as fastapi_app
-from app.main import verify_github_signature
 from app.resolver import address_pr_review, resolve_issue, verify_worktree
 from app.sandbox import WorktreeSandbox
 from app.schemas import InlineReviewComment, IssueContext, PRReviewContext, ResolutionResult
@@ -637,6 +637,7 @@ async def test_github_client_fetch_pr_review_context_parses_auditor_comments() -
 def test_webhook_hmac_issues_and_pull_request_review_routing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    coordinator.reset()
     secret = "super-secret-webhook-key"
     test_settings = Settings(
         _env_file=None,  # type: ignore[call-arg]
@@ -791,6 +792,7 @@ def test_webhook_hmac_issues_and_pull_request_review_routing(
         headers={"X-GitHub-Event": "issues", "X-Hub-Signature-256": _sign(payload)},
     )
     assert no_secret_resp.status_code == 500
+    coordinator.reset()
 
 
 async def test_live_resolve_issue_pushes_branch_and_opens_agent_pr(tmp_path: Path) -> None:
@@ -1014,6 +1016,8 @@ async def test_github_client_crud_and_error_handling() -> None:
                 201,
                 json={"number": 10, "html_url": "https://github.com/acme/app/pull/10"},
             )
+        if request.method == "GET" and request.url.path == "/repos/acme/app/pulls":
+            return httpx.Response(200, json=[])
         if request.method == "POST" and request.url.path == "/repos/acme/app/issues/10/labels":
             return httpx.Response(403, text="forbidden label")
         if (
@@ -1287,3 +1291,144 @@ async def test_stage3_self_heal_still_blocks_if_unfixed(tmp_path: Path) -> None:
     assert result.verification.ruff_clean is False
     gh_mock.create_pull_request.assert_not_called()
     gh_mock.post_issue_comment.assert_awaited_once()
+
+
+async def test_github_client_create_pull_request_idempotent_and_422_race() -> None:
+    patched_calls: list[dict[str, Any]] = []
+    post_attempts = 0
+    get_calls = 0
+
+    def _existing_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/repos/acme/app/pulls":
+            return httpx.Response(
+                200,
+                json=[{"number": 10, "html_url": "https://github.com/acme/app/pull/10"}],
+            )
+        if request.method == "PATCH" and request.url.path == "/repos/acme/app/pulls/10":
+            patched_calls.append(json.loads(request.content.decode()))
+            return httpx.Response(
+                200,
+                json={"number": 10, "html_url": "https://github.com/acme/app/pull/10"},
+            )
+        if request.method == "POST" and request.url.path == "/repos/acme/app/issues/10/labels":
+            return httpx.Response(200, json=[])
+        return httpx.Response(500, text="unexpected")
+
+    gh_existing = GitHubClient("tok", transport=httpx.MockTransport(_existing_handler))
+    url1 = await gh_existing.create_pull_request(
+        "acme", "app", "fix/issue-5", "main", "Updated title", "Updated body", labels=["agent-pr"]
+    )
+    assert url1 == "https://github.com/acme/app/pull/10"
+    assert patched_calls == [{"title": "Updated title", "body": "Updated body"}]
+
+    def _race_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_attempts, get_calls
+        if request.method == "GET" and request.url.path == "/repos/acme/app/pulls":
+            get_calls += 1
+            if get_calls == 1:
+                return httpx.Response(200, json=[])
+            return httpx.Response(
+                200,
+                json=[{"number": 11, "html_url": "https://github.com/acme/app/pull/11"}],
+            )
+        if request.method == "POST" and request.url.path == "/repos/acme/app/pulls":
+            post_attempts += 1
+            return httpx.Response(422, text="A pull request already exists")
+        if request.method == "PATCH" and request.url.path == "/repos/acme/app/pulls/11":
+            return httpx.Response(
+                200,
+                json={"number": 11, "html_url": "https://github.com/acme/app/pull/11"},
+            )
+        if request.method == "POST" and request.url.path == "/repos/acme/app/issues/11/labels":
+            return httpx.Response(200, json=[])
+        return httpx.Response(500, text="unexpected")
+
+    gh_race = GitHubClient("tok", transport=httpx.MockTransport(_race_handler))
+    url2 = await gh_race.create_pull_request(
+        "acme", "app", "fix/issue-6", "main", "Raced title", "Raced body", labels=["agent-pr"]
+    )
+    assert url2 == "https://github.com/acme/app/pull/11"
+    assert post_attempts == 1
+    assert get_calls == 2
+
+
+async def test_webhook_deduplication_and_lock_release_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator.reset()
+    secret = "dedup-secret"
+    test_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        GITHUB_WEBHOOK_SECRET=secret,
+        TARGET_ISSUE_LABEL="agent-fix",
+        AUDITOR_PR_LABEL="agent-pr",
+    )
+    monkeypatch.setattr("app.main.get_settings", lambda: test_settings)
+
+    def _sign(body: bytes) -> str:
+        return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+
+    client = TestClient(fastapi_app)
+
+    # Pre-claim active issue and PR keys to simulate in-flight background jobs
+    assert coordinator.try_claim("issue:UziB26/demo#5") is True
+    assert coordinator.try_claim("pr:UziB26/demo#12") is True
+
+    issue_payload = json.dumps(
+        {
+            "action": "labeled",
+            "label": {"name": "agent-fix"},
+            "repository": {"name": "demo", "owner": {"login": "UziB26"}},
+            "issue": {"number": 5, "title": "Bug", "body": "Details", "labels": []},
+        }
+    ).encode("utf-8")
+    dup_issue = client.post(
+        "/webhook/github",
+        content=issue_payload,
+        headers={
+            "X-GitHub-Event": "issues",
+            "X-Hub-Signature-256": _sign(issue_payload),
+        },
+    )
+    assert dup_issue.status_code == 202
+    assert dup_issue.json()["status"] == "duplicate"
+    assert dup_issue.json()["job_key"] == "issue:UziB26/demo#5"
+
+    pr_payload = json.dumps(
+        {
+            "action": "submitted",
+            "repository": {"name": "demo", "owner": {"login": "UziB26"}},
+            "review": {"id": 99, "state": "changes_requested", "body": "Fix it"},
+            "pull_request": {
+                "number": 12,
+                "title": "fix",
+                "head": {"ref": "fix/issue-5"},
+                "base": {"ref": "main"},
+                "labels": [{"name": "agent-pr"}],
+            },
+        }
+    ).encode("utf-8")
+    dup_pr = client.post(
+        "/webhook/github",
+        content=pr_payload,
+        headers={
+            "X-GitHub-Event": "pull_request_review",
+            "X-Hub-Signature-256": _sign(pr_payload),
+        },
+    )
+    assert dup_pr.status_code == 202
+    assert dup_pr.json()["status"] == "duplicate"
+    assert dup_pr.json()["job_key"] == "pr:UziB26/demo#12"
+
+    # Unhandled crash inside _handle_labeled_issue must still release job_key in finally
+    monkeypatch.setattr("app.main.resolve_issue", AsyncMock(side_effect=RuntimeError("boom")))
+    await _handle_labeled_issue(
+        "UziB26",
+        "demo",
+        5,
+        IssueContext(owner="UziB26", repo="demo", issue_number=5, title="Bug", body="Details"),
+        test_settings,
+        job_key="issue:UziB26/demo#5",
+    )
+    assert coordinator.is_active("issue:UziB26/demo#5") is False
+    coordinator.reset()

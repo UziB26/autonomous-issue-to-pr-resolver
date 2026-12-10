@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from app.sandbox import WorktreeSandbox, _build_auth_git_args
+from app.sandbox import SandboxError, WorktreeSandbox, _build_auth_git_args
 
 
 def _init_git_repo(repo_dir: Path) -> None:
@@ -320,4 +320,73 @@ async def test_auth_git_args_resets_extraheader_and_handles_binary_diff(tmp_path
         assert diff_lines >= 2
         assert "calc.py" in changed
         assert "icon.bin" in changed
+
+
+async def test_commit_and_push_allow_force_push_updates_diverged_fix_branch(
+    tmp_path: Path,
+) -> None:
+    bare_origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+
+    repo_dir = tmp_path / "diverge-repo"
+    _init_git_repo(repo_dir)
+    subprocess.run(
+        ["git", "remote", "add", "origin", str(bare_origin)],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    # Push an older fix/issue-77 commit to origin
+    subprocess.run(
+        ["git", "checkout", "-b", "fix/issue-77"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    (repo_dir / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 99\n")
+    subprocess.run(
+        ["git", "commit", "-am", "Old attempt"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "push", "-u", "origin", "fix/issue-77"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    # Return to default branch so fresh fix/issue-77 diverges from origin/fix/issue-77
+    subprocess.run(["git", "checkout", "-"], cwd=repo_dir, check=True, capture_output=True)
+
+    # 1. Without allow_force_push, diverged push fails cleanly
+    sandbox_strict = WorktreeSandbox(
+        repo_root=repo_dir,
+        worktree_base_dir=tmp_path / "wt1",
+        repo_name="diverge-repo",
+        issue_number=77,
+    )
+    async with sandbox_strict as wt_path:
+        (wt_path / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n")
+        with pytest.raises(SandboxError, match="git push failed"):
+            await sandbox_strict.commit_and_push("fix: attempt 2", allow_force_push=False)
+
+    # 2. With allow_force_push=True on fix/issue-77, diverged branch is force-updated cleanly
+    sandbox_rerun = WorktreeSandbox(
+        repo_root=repo_dir,
+        worktree_base_dir=tmp_path / "wt2",
+        repo_name="diverge-repo",
+        issue_number=77,
+    )
+    async with sandbox_rerun as wt_path:
+        (wt_path / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 2\n")
+        await sandbox_rerun.commit_and_push("fix: attempt 3", allow_force_push=True)
+
+    latest_msg = subprocess.run(
+        ["git", "--git-dir", str(bare_origin), "log", "-1", "--pretty=%s", "fix/issue-77"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert latest_msg == "fix: attempt 3"
 

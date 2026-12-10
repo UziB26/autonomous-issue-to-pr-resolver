@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -15,6 +16,44 @@ from app.resolver import address_pr_review, resolve_issue
 from app.schemas import IssueContext, PRReviewContext
 
 logger = logging.getLogger(__name__)
+
+
+class JobCoordinator:
+    """In-process deduplicator and per-branch async lock preventing concurrent branch races."""
+
+    def __init__(self) -> None:
+        self._active_jobs: set[str] = set()
+        self._branch_locks: dict[str, asyncio.Lock] = {}
+
+    def try_claim(self, job_key: str) -> bool:
+        """Atomically claim a job key; returns False if an identical job is already in flight."""
+        if job_key in self._active_jobs:
+            return False
+        self._active_jobs.add(job_key)
+        return True
+
+    def release(self, job_key: str) -> None:
+        """Release a claimed job key (safe to call even if not present)."""
+        self._active_jobs.discard(job_key)
+
+    def get_branch_lock(self, branch_key: str) -> asyncio.Lock:
+        """Return a per-branch asyncio.Lock to serialize git operations on the same branch."""
+        lock = self._branch_locks.get(branch_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._branch_locks[branch_key] = lock
+        return lock
+
+    def is_active(self, job_key: str) -> bool:
+        return job_key in self._active_jobs
+
+    def reset(self) -> None:
+        """Clear coordinator state (intended for tests)."""
+        self._active_jobs.clear()
+        self._branch_locks.clear()
+
+
+coordinator = JobCoordinator()
 
 app = FastAPI(
     title="Autonomous Issue-to-PR Resolver",
@@ -44,34 +83,47 @@ async def _handle_labeled_issue(
     issue_number: int,
     fallback_issue: IssueContext,
     settings: Settings,
+    job_key: str | None = None,
 ) -> None:
     """Fetch full issue context (including comments) and run the issue resolver pipeline."""
-    issue_ctx = fallback_issue
-    gh_client: GitHubClient | None = None
-    token = settings.effective_github_token
-    if token:
-        gh_client = GitHubClient(token)
-        try:
-            issue_ctx = await gh_client.fetch_issue(owner, repo, issue_number)
-        except Exception as exc:
-            logger.warning(
-                "Failed to fetch issue #%d comments via GitHub API (%s); using webhook payload.",
-                issue_number,
-                exc,
-            )
-
+    branch_key = f"{owner}/{repo}:fix/issue-{issue_number}"
+    lock = coordinator.get_branch_lock(branch_key)
     try:
-        result = await resolve_issue(issue_ctx, settings, dry_run=False, github_client=gh_client)
-        logger.info(
-            "Finished issue #%d: success=%s pr_url=%s tokens=%d elapsed=%.2fs",
-            issue_number,
-            result.success,
-            result.pr_url,
-            result.total_tokens,
-            result.elapsed_seconds,
-        )
-    except Exception:
-        logger.exception("Unhandled error while resolving %s/%s#%d", owner, repo, issue_number)
+        async with lock:
+            issue_ctx = fallback_issue
+            gh_client: GitHubClient | None = None
+            token = settings.effective_github_token
+            if token:
+                gh_client = GitHubClient(token)
+                try:
+                    issue_ctx = await gh_client.fetch_issue(owner, repo, issue_number)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to fetch issue #%d comments via GitHub API (%s); "
+                        "using webhook payload.",
+                        issue_number,
+                        exc,
+                    )
+
+            try:
+                result = await resolve_issue(
+                    issue_ctx, settings, dry_run=False, github_client=gh_client
+                )
+                logger.info(
+                    "Finished issue #%d: success=%s pr_url=%s tokens=%d elapsed=%.2fs",
+                    issue_number,
+                    result.success,
+                    result.pr_url,
+                    result.total_tokens,
+                    result.elapsed_seconds,
+                )
+            except Exception:
+                logger.exception(
+                    "Unhandled error while resolving %s/%s#%d", owner, repo, issue_number
+                )
+    finally:
+        if job_key is not None:
+            coordinator.release(job_key)
 
 
 async def _handle_pr_review(
@@ -81,44 +133,53 @@ async def _handle_pr_review(
     review_id: int,
     fallback_review: PRReviewContext,
     settings: Settings,
+    job_key: str | None = None,
 ) -> None:
     """Fetch full PR review context + inline comments and run address_pr_review."""
-    review_ctx = fallback_review
-    gh_client: GitHubClient | None = None
-    token = settings.effective_github_token
-    if token:
-        gh_client = GitHubClient(token)
-        try:
-            review_ctx = await gh_client.fetch_pr_review_context(
-                owner, repo, pr_number, review_id=review_id or None
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to fetch full PR #%d review context via GitHub API (%s); using payload.",
-                pr_number,
-                exc,
-            )
-
+    branch_key = f"{owner}/{repo}:{fallback_review.head_branch}"
+    lock = coordinator.get_branch_lock(branch_key)
     try:
-        result = await address_pr_review(
-            review_ctx, settings, dry_run=False, github_client=gh_client
-        )
-        logger.info(
-            "Finished PR review #%d on PR #%d: success=%s tokens=%d elapsed=%.2fs",
-            review_id,
-            pr_number,
-            result.success,
-            result.total_tokens,
-            result.elapsed_seconds,
-        )
-    except Exception:
-        logger.exception(
-            "Unhandled error while addressing review #%d on %s/%s#%d",
-            review_id,
-            owner,
-            repo,
-            pr_number,
-        )
+        async with lock:
+            review_ctx = fallback_review
+            gh_client: GitHubClient | None = None
+            token = settings.effective_github_token
+            if token:
+                gh_client = GitHubClient(token)
+                try:
+                    review_ctx = await gh_client.fetch_pr_review_context(
+                        owner, repo, pr_number, review_id=review_id or None
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to fetch full PR #%d review context via GitHub API (%s); "
+                        "using payload.",
+                        pr_number,
+                        exc,
+                    )
+
+            try:
+                result = await address_pr_review(
+                    review_ctx, settings, dry_run=False, github_client=gh_client
+                )
+                logger.info(
+                    "Finished PR review #%d on PR #%d: success=%s tokens=%d elapsed=%.2fs",
+                    review_id,
+                    pr_number,
+                    result.success,
+                    result.total_tokens,
+                    result.elapsed_seconds,
+                )
+            except Exception:
+                logger.exception(
+                    "Unhandled error while addressing review #%d on %s/%s#%d",
+                    review_id,
+                    owner,
+                    repo,
+                    pr_number,
+                )
+    finally:
+        if job_key is not None:
+            coordinator.release(job_key)
 
 
 @app.get("/health")
@@ -171,6 +232,14 @@ async def github_webhook(
                 detail="Malformed GitHub issues webhook payload.",
             )
 
+        job_key = f"issue:{owner}/{repo}#{issue_number}"
+        if not coordinator.try_claim(job_key):
+            return {
+                "status": "duplicate",
+                "reason": "already_in_progress",
+                "job_key": job_key,
+            }
+
         labels = [
             str(lbl["name"])
             for lbl in issue_data.get("labels", [])
@@ -192,6 +261,7 @@ async def github_webhook(
             issue_number,
             fallback_issue,
             settings,
+            job_key,
         )
         return {
             "status": "accepted",
@@ -241,6 +311,14 @@ async def github_webhook(
                 detail="Malformed GitHub pull_request_review webhook payload.",
             )
 
+        job_key = f"pr:{owner}/{repo}#{pr_number}"
+        if not coordinator.try_claim(job_key):
+            return {
+                "status": "duplicate",
+                "reason": "already_in_progress",
+                "job_key": job_key,
+            }
+
         fallback_review = PRReviewContext(
             owner=owner,
             repo=repo,
@@ -261,6 +339,7 @@ async def github_webhook(
             review_id,
             fallback_review,
             settings,
+            job_key,
         )
         return {
             "status": "accepted",

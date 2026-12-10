@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 from typing import Any
@@ -140,6 +141,49 @@ class GitHubClient:
             )
             self._raise_for_status(resp, f"add labels to #{issue_number}")
 
+    async def find_open_pull_request(
+        self,
+        owner: str,
+        repo: str,
+        head_branch: str,
+    ) -> dict[str, Any] | None:
+        """Find an existing open Pull Request for `owner:head_branch`, if one exists."""
+        async with self._build_client() as client:
+            resp = await client.get(
+                f"/repos/{owner}/{repo}/pulls",
+                params={"state": "open", "head": f"{owner}:{head_branch}", "per_page": 1},
+            )
+            if not resp.is_success:
+                return None
+            items: Any = resp.json()
+            if isinstance(items, list) and items:
+                return dict(items[0])
+            return None
+
+    async def update_pull_request(
+        self,
+        owner: str,
+        repo: str,
+        pr_number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+    ) -> str:
+        """Update an existing Pull Request's title and/or body and return its HTML URL."""
+        payload: dict[str, Any] = {}
+        if title is not None:
+            payload["title"] = title
+        if body is not None:
+            payload["body"] = body
+        async with self._build_client() as client:
+            resp = await client.patch(
+                f"/repos/{owner}/{repo}/pulls/{pr_number}",
+                json=payload,
+            )
+            self._raise_for_status(resp, f"update PR #{pr_number}")
+            data: dict[str, Any] = resp.json()
+            return str(data["html_url"])
+
     async def create_pull_request(
         self,
         owner: str,
@@ -150,7 +194,26 @@ class GitHubClient:
         body: str,
         labels: list[str] | None = None,
     ) -> str:
-        """Open a Pull Request, optionally apply labels, and return its HTML URL."""
+        """Idempotently open or update a Pull Request, apply labels, and return its HTML URL."""
+        existing = await self.find_open_pull_request(owner, repo, head_branch)
+        if existing is not None and int(existing.get("number") or 0) > 0:
+            pr_number = int(existing["number"])
+            pr_url = await self.update_pull_request(
+                owner, repo, pr_number, title=title, body=body
+            )
+            if labels:
+                try:
+                    await self.add_labels(owner, repo, pr_number, labels)
+                except GitHubClientError as exc:
+                    logger.warning(
+                        "PR #%d updated at %s, but applying labels %s failed: %s",
+                        pr_number,
+                        pr_url,
+                        labels,
+                        exc,
+                    )
+            return pr_url
+
         payload = {
             "title": title,
             "head": head_branch,
@@ -159,6 +222,18 @@ class GitHubClient:
         }
         async with self._build_client() as client:
             resp = await client.post(f"/repos/{owner}/{repo}/pulls", json=payload)
+            if resp.status_code == 422:
+                # Race condition fallback: PR was created concurrently for this head branch
+                raced = await self.find_open_pull_request(owner, repo, head_branch)
+                if raced is not None and int(raced.get("number") or 0) > 0:
+                    pr_number = int(raced["number"])
+                    pr_url = await self.update_pull_request(
+                        owner, repo, pr_number, title=title, body=body
+                    )
+                    if labels:
+                        with contextlib.suppress(GitHubClientError):
+                            await self.add_labels(owner, repo, pr_number, labels)
+                    return pr_url
             self._raise_for_status(resp, f"create PR for {head_branch}")
             data: dict[str, Any] = resp.json()
             pr_url = str(data["html_url"])
