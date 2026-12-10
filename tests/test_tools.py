@@ -257,3 +257,30 @@ async def test_get_git_diff_tracks_edits_new_files_scoping_and_jail(tmp_path: Pa
 
     tool_names = {t["function"]["name"] for t in registry.openai_tool_schemas()}
     assert "get_git_diff" in tool_names
+
+
+async def test_repo_policy_extra_protected_paths_and_custom_commands(tmp_path: Path) -> None:
+    wt = _setup_worktree(tmp_path)
+    (wt / ".issue-resolver.yml").write_text("max_diff_lines: 100\n", encoding="utf-8")
+    (wt / "migrations").mkdir()
+    (wt / "migrations" / "001_init.sql").write_text("CREATE TABLE t(id INT);\n", encoding="utf-8")
+    (wt / "secrets.yaml").write_text("key: value\n", encoding="utf-8")
+
+    registry = SandboxToolRegistry(
+        wt,
+        extra_protected_paths=["migrations/**", "secrets.yaml"],
+        test_command=["python3", "-c", "print('custom-test-ok')"],
+        lint_command=["python3", "-c", "print('custom-lint-ok')"],
+    )
+
+    # .issue-resolver.yml and extra_protected_paths are blocked from edits
+    for blocked in (".issue-resolver.yml", "migrations/001_init.sql", "secrets.yaml"):
+        with pytest.raises(PermissionError, match="protected path"):
+            await registry.apply_search_replace(blocked, "a", "b")
+
+    # Custom test_command and lint_command execute cleanly without pytest/ruff
+    rc_t, out_t = await registry.run_pytest_raw("tests/")
+    assert rc_t == 0 and "custom-test-ok" in out_t
+
+    rc_l, out_l = await registry.run_ruff_raw(".")
+    assert rc_l == 0 and "custom-lint-ok" in out_l

@@ -31,13 +31,16 @@ All settings are loaded via Pydantic v2 `BaseSettings` ([`app/config.py`](../app
 | `TARGET_ISSUE_LABEL` | `str` | `"agent-fix"` | Issue label that triggers `resolve_issue` (`issue-resolve.yml` and `/webhook/github`). |
 | `AUDITOR_PR_LABEL` | `str` | `"agent-pr"` | Label applied to agent-opened PRs and used to scope `pull_request_review` automation. |
 | `MAX_REVIEW_ROUNDS` | `int` (1–10) | `2` | Hard circuit breaker capping automated review-fix rounds per PR to prevent infinite Resolver ↔ Auditor ping-pong loops. |
+| `ALLOWED_TRIGGER_ASSOCIATIONS` | `str` | `"OWNER,MEMBER,COLLABORATOR"` | Comma-separated GitHub `author_association` values allowed to trigger webhook runs (set empty alongside `ALLOWED_TRIGGER_USERS` to disable). |
+| `ALLOWED_TRIGGER_USERS` | `str` | `""` | Optional comma-separated GitHub usernames explicitly allowed to trigger runs. |
 
-### Sandbox & Verification Limits
+### Sandbox, Verification & Audit Log Limits
 
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `REPO_ROOT` | `Path` | `.` | Path to the local git repository root from which worktrees are created. |
 | `WORKTREE_BASE_DIR` | `Path` | `/tmp/issue-resolver-worktrees` | Directory where temporary git worktrees are created and cleaned up. |
+| `AUDIT_LOG_PATH` | `Path` | `.issue-resolver-runs.jsonl` | Path to the structured JSONL run audit log powering `GET /metrics`. |
 | `MAX_REPRO_ITERATIONS` | `int` | `5` | Maximum LLM tool-calling iterations in Stage 1 (`reproduce`). |
 | `MAX_PATCH_ITERATIONS` | `int` | `8` | Maximum LLM tool-calling iterations in Stage 2 (`patch`) and `review_fix`. |
 | `MAX_SELF_HEAL_ATTEMPTS` | `int` (0–3) | `1` | Bounded Stage 3 self-heal recovery passes when verification fails (e.g. minor `ruff` or test errors); set `0` to disable. |
@@ -101,3 +104,31 @@ LLM_PROVIDER=groq
 LLM_API_KEY=gsk_...
 LLM_MODEL=llama-3.3-70b-versatile
 ```
+
+---
+
+## Per-Repository Policy (`.issue-resolver.yml`)
+
+Mirroring `Autonomous_PR_Auditor`'s `.pr-auditor.yml`, target repositories can commit an optional `.issue-resolver.yml` (or `.issue-resolver.yaml`) at the repository root to customize test/lint commands, extra protected paths, diff limits, and prompt rules:
+
+```yaml
+# Optional custom test/lint commands (enables non-Python repos; executed without shell)
+test_command: ["npm", "test"]
+lint_command: ["npm", "run", "lint"]
+
+# Additional protected globs/prefixes blocked from agent edits
+extra_protected_paths:
+  - "migrations/**"
+  - "infra/**"
+  - "secrets.yaml"
+
+# Optional override for MAX_DIFF_LINES (10–5000)
+max_diff_lines: 250
+
+# Extra engineering rules appended to Stage 1, Stage 2, and Review-Fix system prompts
+custom_instructions:
+  - "Keep public API signatures backward-compatible."
+  - "Include docstrings on all newly added helpers."
+```
+
+`.issue-resolver.yml` and `.issue-resolver.yaml` are always protected from agent edits.

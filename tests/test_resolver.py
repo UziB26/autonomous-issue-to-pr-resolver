@@ -16,12 +16,18 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 import cli as cli_module
-from app.config import Settings
+from app.config import Settings, load_repo_policy
 from app.github_client import AGENT_REVIEW_FIX_MARKER, GitHubClient, GitHubClientError
 from app.llm_client import LLMResponse, ToolCall
-from app.main import _handle_labeled_issue, coordinator, verify_github_signature
+from app.main import (
+    _handle_labeled_issue,
+    coordinator,
+    is_authorized_trigger,
+    verify_github_signature,
+)
 from app.main import app as fastapi_app
-from app.resolver import address_pr_review, resolve_issue, verify_worktree
+from app.metrics import summarize_metrics
+from app.resolver import address_pr_review, extract_trace_id, resolve_issue, verify_worktree
 from app.sandbox import WorktreeSandbox
 from app.schemas import InlineReviewComment, IssueContext, PRReviewContext, ResolutionResult
 from app.tools import SandboxToolRegistry
@@ -80,6 +86,7 @@ class ScriptedLLMClient:
     def __init__(self, script: list[LLMResponse]) -> None:
         self._script = list(script)
         self.calls: list[str] = []
+        self.trace_ids: list[str] = []
         self.seen_messages: list[list[dict[str, Any]]] = []
 
     async def chat_completion(
@@ -94,6 +101,7 @@ class ScriptedLLMClient:
         stream: bool | None = None,
     ) -> LLMResponse:
         self.calls.append(stage)
+        self.trace_ids.append(trace_id)
         self.seen_messages.append([dict(m) for m in messages])
         return self._script.pop(0)
 
@@ -168,6 +176,7 @@ def _make_settings(
         LLM_MODEL="gpt-4o",
         REPO_ROOT=repo_dir,
         WORKTREE_BASE_DIR=tmp_path / "worktrees",
+        AUDIT_LOG_PATH=tmp_path / "runs.jsonl",
         MAX_REPRO_ITERATIONS=4,
         MAX_PATCH_ITERATIONS=4,
         MAX_SELF_HEAL_ATTEMPTS=max_self_heal_attempts,
@@ -1431,4 +1440,198 @@ async def test_webhook_deduplication_and_lock_release_on_error(
         job_key="issue:UziB26/demo#5",
     )
     assert coordinator.is_active("issue:UziB26/demo#5") is False
+    coordinator.reset()
+
+
+async def test_spark_trace_propagation_repo_policy_and_metrics_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bare_origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+    repo_dir = _create_buggy_repo(tmp_path)
+    (repo_dir / ".issue-resolver.yml").write_text(
+        "max_diff_lines: 250\n"
+        "extra_protected_paths:\n"
+        "  - 'migrations/**'\n"
+        "custom_instructions:\n"
+        "  - 'Always include docstrings on modified functions.'\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", ".issue-resolver.yml"], cwd=repo_dir, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "Add resolver policy"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "remote", "add", "origin", str(bare_origin)],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+
+    loaded_policy = load_repo_policy(repo_dir)
+    assert loaded_policy.max_diff_lines == 250
+    assert "migrations/**" in loaded_policy.extra_protected_paths
+    assert loaded_policy.custom_instructions == ["Always include docstrings on modified functions."]
+
+    settings = _make_settings(repo_dir, tmp_path)
+    patch_json = json.dumps(
+        {
+            "fix_summary": "Raise ValueError on zero divisor",
+            "modified_files": ["calc.py"],
+            "root_cause_explanation": "divide() lacked b == 0 guard",
+            "verification_notes": "All checks passed",
+        }
+    )
+    script = [
+        *_repro_stage_responses(),
+        LLMResponse(
+            tool_calls=[
+                ToolCall(
+                    id="p1",
+                    name="apply_search_replace",
+                    arguments=json.dumps(
+                        {
+                            "file_path": "calc.py",
+                            "old_str": "def divide(a: float, b: float) -> float:\n    return a / b",
+                            "new_str": (
+                                "def divide(a: float, b: float) -> float:\n"
+                                "    if b == 0:\n"
+                                "        raise ValueError('Cannot divide by zero')\n"
+                                "    return a / b"
+                            ),
+                        }
+                    ),
+                )
+            ],
+            total_tokens=80,
+        ),
+        LLMResponse(content=f"```json\n{patch_json}\n```", total_tokens=30),
+    ]
+
+    gh_mock = AsyncMock()
+    gh_mock.get_default_branch.return_value = "main"
+    gh_mock.create_pull_request.return_value = "https://github.com/acme/buggy-repo/pull/7"
+
+    llm_solve = ScriptedLLMClient(script)
+    solve_res = await resolve_issue(
+        _sample_issue(),
+        settings,
+        dry_run=False,
+        llm_client=llm_solve,  # type: ignore[arg-type]
+        github_client=gh_mock,
+    )
+    assert solve_res.success is True
+    assert solve_res.trace_id != ""
+    # Custom policy instructions injected into Stage 1 system prompt
+    stage1_sys = llm_solve.seen_messages[0][0]["content"]
+    assert "Always include docstrings on modified functions." in stage1_sys
+
+    # PR body embeds <!-- elenjical-trace:<trace_id> --> for downstream propagation
+    pr_body = gh_mock.create_pull_request.call_args.kwargs["body"]
+    extracted_trace = extract_trace_id(pr_body)
+    assert extracted_trace == solve_res.trace_id
+
+    # address_pr_review reuses the EXACT same Spark trace_id from pr_body
+    review_ctx = PRReviewContext(
+        owner="acme",
+        repo="buggy-repo",
+        pr_number=7,
+        head_branch="fix/issue-7",
+        base_branch="main",
+        pr_title="fix: divide",
+        pr_body=pr_body,
+        review_id=300,
+        review_state="changes_requested",
+        review_summary="**Verdict:** CHANGES REQUESTED",
+        inline_comments=[],
+        existing_agent_push_count=2,  # Trip circuit breaker quickly to verify trace & metrics
+    )
+    review_res = await address_pr_review(
+        review_ctx,
+        settings,
+        dry_run=True,
+        llm_client=ScriptedLLMClient([]),  # type: ignore[arg-type]
+    )
+    assert review_res.trace_id == solve_res.trace_id
+
+    # Verify JSONL audit log & GET /metrics endpoint
+    summary = summarize_metrics(settings.AUDIT_LOG_PATH)
+    assert summary["total_runs"] == 2
+    assert summary["successful_runs"] == 1
+    assert summary["failed_runs"] == 1
+    assert summary["success_rate"] == 0.5
+    assert summary["by_mode"] == {"issue_solve": 1, "review_fix": 1}
+
+    monkeypatch.setattr("app.main.get_settings", lambda: settings)
+    client = TestClient(fastapi_app)
+    metrics_resp = client.get("/metrics")
+    assert metrics_resp.status_code == 200
+    assert metrics_resp.json()["total_runs"] == 2
+
+
+def test_webhook_trigger_authorization(monkeypatch: pytest.MonkeyPatch) -> None:
+    coordinator.reset()
+    secret = "auth-secret"
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        GITHUB_WEBHOOK_SECRET=secret,
+        ALLOWED_TRIGGER_ASSOCIATIONS="OWNER,MEMBER,COLLABORATOR",
+        ALLOWED_TRIGGER_USERS="trusted-bot",
+    )
+    monkeypatch.setattr("app.main.get_settings", lambda: settings)
+    monkeypatch.setattr("app.main._handle_labeled_issue", AsyncMock())
+
+    # External non-collaborator applying label on their own issue -> denied
+    stranger_payload = {
+        "action": "labeled",
+        "label": {"name": "agent-fix"},
+        "repository": {"name": "demo", "owner": {"login": "UziB26"}},
+        "sender": {"login": "random-user", "type": "User"},
+        "issue": {"number": 1, "author_association": "NONE", "title": "t", "body": "b"},
+    }
+    assert is_authorized_trigger(stranger_payload, settings, event="issues") is False
+
+    # Repo owner applying label on an external user's issue -> allowed!
+    owner_payload = {
+        **stranger_payload,
+        "sender": {"login": "UziB26", "type": "User"},
+    }
+    assert is_authorized_trigger(owner_payload, settings, event="issues") is True
+
+    # Allowlisted user -> allowed!
+    allowlisted = {**stranger_payload, "sender": {"login": "trusted-bot", "type": "User"}}
+    assert is_authorized_trigger(allowlisted, settings, event="issues") is True
+
+    # Bot submitting PR review (Autonomous_PR_Auditor) -> allowed!
+    bot_review = {
+        "repository": {"name": "demo", "owner": {"login": "UziB26"}},
+        "sender": {"login": "github-actions[bot]", "type": "Bot"},
+        "review": {"author_association": "NONE"},
+    }
+    assert is_authorized_trigger(bot_review, settings, event="pull_request_review") is True
+
+    # External non-collaborator submitting PR review -> denied!
+    stranger_review = {
+        "repository": {"name": "demo", "owner": {"login": "UziB26"}},
+        "sender": {"login": "random-user", "type": "User"},
+        "review": {"author_association": "NONE"},
+    }
+    assert is_authorized_trigger(stranger_review, settings, event="pull_request_review") is False
+
+    # End-to-end HTTP webhook check rejects stranger cleanly as ignored/unauthorized_trigger
+    raw = json.dumps(stranger_payload).encode("utf-8")
+    sig = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    client = TestClient(fastapi_app)
+    resp = client.post(
+        "/webhook/github",
+        content=raw,
+        headers={"X-GitHub-Event": "issues", "X-Hub-Signature-256": sig},
+    )
+    assert resp.status_code == 202
+    assert resp.json()["status"] == "ignored"
+    assert resp.json()["reason"] == "unauthorized_trigger"
     coordinator.reset()

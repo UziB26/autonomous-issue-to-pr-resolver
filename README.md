@@ -122,7 +122,8 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 - `GET /health` → `{"status": "ok"}`
-- `POST /webhook/github` → Verifies `X-Hub-Signature-256`, handles both:
+- `GET /metrics` → Aggregated solve-rate, token spend, latency, and recent run KPIs from the JSONL audit log (`AUDIT_LOG_PATH`)
+- `POST /webhook/github` → Verifies `X-Hub-Signature-256`, enforces trigger authorization (`ALLOWED_TRIGGER_ASSOCIATIONS` / `ALLOWED_TRIGGER_USERS`), deduplicates in-flight jobs, and handles both:
   - `issues` (`action == "labeled"`, `label.name == TARGET_ISSUE_LABEL`) → queues `resolve_issue`
   - `pull_request_review` (`action == "submitted"`, `changes_requested` / auditor fallback on `AUDITOR_PR_LABEL` PRs) → queues `address_pr_review`
 
@@ -151,9 +152,10 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 │   ├── sandbox.py                  # Async git worktree manager (new branch or existing PR branch)
 │   ├── tools.py                    # Path-jailed read/search/patch + sandboxed pytest/ruff tools
 │   ├── llm_client.py               # Async SSE tool-calling client + Spark headers + Retry-After
+│   ├── metrics.py                  # Structured JSONL run audit log & KPI aggregation
 │   ├── resolver.py                 # 3-stage Reproduce -> Patch -> Verify + Review-Fix loop
 │   ├── github_client.py            # GitHub REST client (issues, PRs, inline comments, replies)
-│   └── main.py                     # FastAPI server handling `issues` & `pull_request_review`
+│   └── main.py                     # FastAPI server (`/health`, `/metrics`, `/webhook/github`)
 ├── cli.py                          # Typer + Rich CLI (`solve`, `address-review`, `local-bug`)
 ├── docs/
 │   ├── ARCHITECTURE.md

@@ -12,6 +12,7 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, st
 
 from app.config import Settings, get_settings
 from app.github_client import GitHubClient, is_actionable_changes_requested_review
+from app.metrics import summarize_metrics
 from app.resolver import address_pr_review, resolve_issue
 from app.schemas import IssueContext, PRReviewContext
 
@@ -182,10 +183,71 @@ async def _handle_pr_review(
             coordinator.release(job_key)
 
 
+def is_authorized_trigger(
+    payload: dict[str, Any],
+    settings: Settings,
+    *,
+    event: str,
+) -> bool:
+    """Verify the actor triggering a webhook is authorized (protects public repos from abuse)."""
+    allowed_assocs = settings.allowed_trigger_associations_set
+    allowed_users = settings.allowed_trigger_users_set
+    if not allowed_assocs and not allowed_users:
+        return True
+
+    repo_owner = str(((payload.get("repository") or {}).get("owner") or {}).get("login") or "")
+    sender = payload.get("sender") or {}
+    sender_login = str(sender.get("login") or "")
+    sender_type = str(sender.get("type") or "")
+
+    # Explicit username allowlist
+    if sender_login and sender_login.lower() in allowed_users:
+        return True
+
+    # Repository owner is always authorized when OWNER is allowed
+    if (
+        sender_login
+        and repo_owner
+        and sender_login.lower() == repo_owner.lower()
+        and "OWNER" in allowed_assocs
+    ):
+        return True
+
+    # Automated bots (e.g. github-actions[bot] running Autonomous_PR_Auditor) on PR reviews
+    if event == "pull_request_review" and sender_type == "Bot":
+        return True
+
+    if event == "pull_request_review":
+        review = payload.get("review") or {}
+        assoc = str(review.get("author_association") or "").upper()
+        if assoc:
+            return assoc in allowed_assocs
+        # If payload omitted both sender and author_association (minimal local payload), allow
+        return not sender_login
+
+    if event == "issues":
+        issue = payload.get("issue") or {}
+        assoc = str(issue.get("author_association") or "").upper()
+        if assoc and assoc in allowed_assocs:
+            return True
+        # If neither sender nor author_association is present, allow minimal payloads;
+        # if sender IS present and wasn't repo owner / allowlisted / authorized assoc, deny.
+        return not sender_login and not assoc
+
+    return True
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     """Liveness probe endpoint."""
     return {"status": "ok"}
+
+
+@app.get("/metrics")
+async def metrics() -> dict[str, Any]:
+    """Return aggregated solve-rate, token, and latency KPIs from the JSONL audit log."""
+    settings = get_settings()
+    return summarize_metrics(settings.AUDIT_LOG_PATH)
 
 
 @app.post("/webhook/github", status_code=status.HTTP_202_ACCEPTED)
@@ -231,6 +293,13 @@ async def github_webhook(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Malformed GitHub issues webhook payload.",
             )
+
+        if not is_authorized_trigger(payload, settings, event="issues"):
+            return {
+                "status": "ignored",
+                "reason": "unauthorized_trigger",
+                "issue_number": issue_number,
+            }
 
         job_key = f"issue:{owner}/{repo}#{issue_number}"
         if not coordinator.try_claim(job_key):
@@ -310,6 +379,13 @@ async def github_webhook(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Malformed GitHub pull_request_review webhook payload.",
             )
+
+        if not is_authorized_trigger(payload, settings, event="pull_request_review"):
+            return {
+                "status": "ignored",
+                "reason": "unauthorized_trigger",
+                "pr_number": pr_number,
+            }
 
         job_key = f"pr:{owner}/{repo}#{pr_number}"
         if not coordinator.try_claim(job_key):

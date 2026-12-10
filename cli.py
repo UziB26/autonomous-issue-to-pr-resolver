@@ -101,6 +101,8 @@ def _render_result(result: ResolutionResult) -> None:
     telemetry = Table(title="Telemetry")
     telemetry.add_column("Metric", style="bold")
     telemetry.add_column("Value")
+    if result.trace_id:
+        telemetry.add_row("Trace ID", result.trace_id)
     telemetry.add_row("Total Tokens", str(result.total_tokens))
     telemetry.add_row("Tool Calls", str(result.tool_calls_count))
     telemetry.add_row("Elapsed Time", f"{result.elapsed_seconds:.2f}s")

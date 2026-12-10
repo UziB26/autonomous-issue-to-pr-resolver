@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable
@@ -13,9 +14,10 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from app.config import Settings
+from app.config import RepoResolverPolicy, Settings, load_repo_policy
 from app.github_client import AGENT_REVIEW_FIX_MARKER, GitHubClient
 from app.llm_client import AsyncLLMClient
+from app.metrics import RunMetricRecord, append_run_metric
 from app.sandbox import WorktreeSandbox
 from app.schemas import (
     IssueContext,
@@ -59,6 +61,26 @@ REVIEW_FIX_TOOLS = {
 }
 
 MAX_PRESEED_FILES = 120
+
+_TRACE_MARKER_RE = re.compile(
+    r"<!--\s*elenjical-trace:([0-9a-fA-F-]+)\s*-->",
+    re.IGNORECASE,
+)
+
+
+def extract_trace_id(text: str | None) -> str | None:
+    """Extract a propagated X-Elenjical-Trace UUID from a PR body or comment."""
+    if not text:
+        return None
+    match = _TRACE_MARKER_RE.search(text)
+    return match.group(1).strip() if match else None
+
+
+def _append_custom_instructions(prompt: str, policy: RepoResolverPolicy) -> str:
+    if not policy.custom_instructions:
+        return prompt
+    bullets = "\n".join(f"- {rule}" for rule in policy.custom_instructions)
+    return f"{prompt}\n\n### Repository Policy Instructions (`.issue-resolver.yml`)\n{bullets}"
 
 
 def _file_contains_assert(file_path: Path) -> bool:
@@ -295,6 +317,7 @@ async def verify_worktree(
     max_diff_lines: int,
     *,
     base_ref: str = "HEAD",
+    extra_protected_paths: list[str] | None = None,
 ) -> VerificationGateReport:
     """Deterministic Stage 3 verification gate; never trusts LLM self-reports."""
     failure_reasons: list[str] = []
@@ -354,7 +377,9 @@ async def verify_worktree(
             f"Diff too large: {diff_line_count} changed lines exceeds limit of {max_diff_lines}."
         )
 
-    touched_protected = [f for f in changed_files if is_protected_path(f)]
+    touched_protected = [
+        f for f in changed_files if is_protected_path(f, extra_protected_paths)
+    ]
     protected_files_untouched = len(touched_protected) == 0
     if not protected_files_untouched:
         failure_reasons.append(
@@ -425,6 +450,8 @@ async def _attempt_self_heal(
     trace_id: str,
     repro_test_file: str | None,
     config: Settings,
+    max_diff_lines: int,
+    extra_protected_paths: list[str] | None,
     verification: VerificationGateReport,
     patch: PatchOutcome | None,
     notify: Callable[[str], None],
@@ -465,8 +492,9 @@ async def _attempt_self_heal(
             sandbox=sandbox,
             tools=tools,
             repro_test_file=repro_test_file,
-            max_diff_lines=config.MAX_DIFF_LINES,
+            max_diff_lines=max_diff_lines,
             base_ref=base_ref,
+            extra_protected_paths=extra_protected_paths,
         )
 
     return current_report, current_patch, extra_tokens, extra_calls
@@ -504,6 +532,7 @@ def _format_pr_body(
         f"- Total Tokens: `{total_tokens}`\n"
         f"- Tool Calls: `{tool_calls_count}`\n"
         f"- Elapsed: `{elapsed_seconds:.2f}s`\n"
+        f"<!-- elenjical-trace:{trace_id} -->\n"
     )
 
 
@@ -548,7 +577,8 @@ def _format_review_fix_summary_comment(
         f"- Diff size: **{verification.diff_line_count}** changed lines\n\n"
         f"_Trace ID: `{trace_id}` · Tokens: `{total_tokens}` · "
         f"Tool calls: `{tool_calls_count}` · Elapsed: `{elapsed_seconds:.2f}s`_\n"
-        f"<!-- issue-resolver:review-round={round_number} -->"
+        f"<!-- issue-resolver:review-round={round_number} -->\n"
+        f"<!-- elenjical-trace:{trace_id} -->"
     )
 
 
@@ -580,6 +610,13 @@ async def resolve_issue(
         if on_stage is not None:
             on_stage(msg)
 
+    def _record_and_return(res: ResolutionResult) -> ResolutionResult:
+        append_run_metric(
+            config.AUDIT_LOG_PATH,
+            RunMetricRecord.from_result(f"{issue.owner}/{issue.repo}", res),
+        )
+        return res
+
     sandbox = WorktreeSandbox(
         repo_root=config.REPO_ROOT,
         worktree_base_dir=config.WORKTREE_BASE_DIR,
@@ -590,16 +627,24 @@ async def resolve_issue(
         auth_token=push_token,
     )
     async with sandbox as worktree_path:
+        policy = load_repo_policy(worktree_path)
+        effective_max_diff = policy.max_diff_lines or config.MAX_DIFF_LINES
         tools = SandboxToolRegistry(
             worktree_root=worktree_path,
             test_timeout_seconds=config.TEST_TIMEOUT_SECONDS,
+            extra_protected_paths=policy.extra_protected_paths,
+            test_command=policy.test_command,
+            lint_command=policy.lint_command,
         )
 
         # --- Stage 1: Reproduce & Localize ---
         _notify("Stage 1/3: Reproducing issue & writing failing test...")
         repo_tree = await _build_repo_tree_snippet(tools)
         repro_messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _build_repro_system_prompt()},
+            {
+                "role": "system",
+                "content": _append_custom_instructions(_build_repro_system_prompt(), policy),
+            },
             {"role": "user", "content": _format_issue_prompt(issue, repo_tree=repo_tree)},
         ]
         repro_model, tokens_1, calls_1 = await _run_agent_loop(
@@ -632,14 +677,17 @@ async def resolve_issue(
                         trace_id,
                     ),
                 )
-            return ResolutionResult(
-                mode="issue_solve",
-                target_number=issue.issue_number,
-                success=False,
-                branch_name=branch_name,
-                total_tokens=total_tokens,
-                tool_calls_count=tool_calls_count,
-                elapsed_seconds=elapsed,
+            return _record_and_return(
+                ResolutionResult(
+                    mode="issue_solve",
+                    target_number=issue.issue_number,
+                    success=False,
+                    branch_name=branch_name,
+                    trace_id=trace_id,
+                    total_tokens=total_tokens,
+                    tool_calls_count=tool_calls_count,
+                    elapsed_seconds=elapsed,
+                )
             )
 
         reproduction = repro_model
@@ -674,15 +722,18 @@ async def resolve_issue(
                         f"#{issue.issue_number}", "Stage 1 (Reproduce)", [reason], trace_id
                     ),
                 )
-            return ResolutionResult(
-                mode="issue_solve",
-                target_number=issue.issue_number,
-                success=False,
-                branch_name=branch_name,
-                reproduction=reproduction,
-                total_tokens=total_tokens,
-                tool_calls_count=tool_calls_count,
-                elapsed_seconds=elapsed,
+            return _record_and_return(
+                ResolutionResult(
+                    mode="issue_solve",
+                    target_number=issue.issue_number,
+                    success=False,
+                    branch_name=branch_name,
+                    trace_id=trace_id,
+                    reproduction=reproduction,
+                    total_tokens=total_tokens,
+                    tool_calls_count=tool_calls_count,
+                    elapsed_seconds=elapsed,
+                )
             )
 
         # Lock reproduction test file against modification during Stage 2
@@ -692,7 +743,12 @@ async def resolve_issue(
         # --- Stage 2: Patch & Iterate ---
         _notify("Stage 2/3: Patching source files & iterating with tests/ruff...")
         patch_messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _build_patch_system_prompt(reproduction)},
+            {
+                "role": "system",
+                "content": _append_custom_instructions(
+                    _build_patch_system_prompt(reproduction), policy
+                ),
+            },
             {
                 "role": "user",
                 "content": (
@@ -728,7 +784,8 @@ async def resolve_issue(
             sandbox=sandbox,
             tools=tools,
             repro_test_file=reproduction.repro_test_file,
-            max_diff_lines=config.MAX_DIFF_LINES,
+            max_diff_lines=effective_max_diff,
+            extra_protected_paths=policy.extra_protected_paths,
         )
         if not verification.passed and config.MAX_SELF_HEAL_ATTEMPTS > 0:
             verification, patch, heal_tokens, heal_calls = await _attempt_self_heal(
@@ -742,6 +799,8 @@ async def resolve_issue(
                 trace_id=trace_id,
                 repro_test_file=reproduction.repro_test_file,
                 config=config,
+                max_diff_lines=effective_max_diff,
+                extra_protected_paths=policy.extra_protected_paths,
                 verification=verification,
                 patch=patch,
                 notify=_notify,
@@ -790,18 +849,21 @@ async def resolve_issue(
                         body=pr_body,
                         labels=pr_labels,
                     )
-            return ResolutionResult(
-                mode="issue_solve",
-                target_number=issue.issue_number,
-                success=True,
-                branch_name=branch_name,
-                pr_url=pr_url,
-                reproduction=reproduction,
-                patch=patch,
-                verification=verification,
-                total_tokens=total_tokens,
-                tool_calls_count=tool_calls_count,
-                elapsed_seconds=elapsed,
+            return _record_and_return(
+                ResolutionResult(
+                    mode="issue_solve",
+                    target_number=issue.issue_number,
+                    success=True,
+                    branch_name=branch_name,
+                    trace_id=trace_id,
+                    pr_url=pr_url,
+                    reproduction=reproduction,
+                    patch=patch,
+                    verification=verification,
+                    total_tokens=total_tokens,
+                    tool_calls_count=tool_calls_count,
+                    elapsed_seconds=elapsed,
+                )
             )
 
         # Verification gate failed — do NOT push or open PR; comment transparently on issue
@@ -818,18 +880,21 @@ async def resolve_issue(
                 ),
             )
 
-        return ResolutionResult(
-            mode="issue_solve",
-            target_number=issue.issue_number,
-            success=False,
-            branch_name=branch_name,
-            pr_url=None,
-            reproduction=reproduction,
-            patch=patch,
-            verification=verification,
-            total_tokens=total_tokens,
-            tool_calls_count=tool_calls_count,
-            elapsed_seconds=elapsed,
+        return _record_and_return(
+            ResolutionResult(
+                mode="issue_solve",
+                target_number=issue.issue_number,
+                success=False,
+                branch_name=branch_name,
+                trace_id=trace_id,
+                pr_url=None,
+                reproduction=reproduction,
+                patch=patch,
+                verification=verification,
+                total_tokens=total_tokens,
+                tool_calls_count=tool_calls_count,
+                elapsed_seconds=elapsed,
+            )
         )
 
 
@@ -844,7 +909,11 @@ async def address_pr_review(
 ) -> ResolutionResult:
     """Maker-Checker loop: address Autonomous_PR_Auditor review findings on an existing PR."""
     start_time = time.monotonic()
-    trace_id = str(uuid.uuid4())
+    trace_id = (
+        extract_trace_id(review.pr_body)
+        or extract_trace_id(review.review_summary)
+        or str(uuid.uuid4())
+    )
     push_token = config.effective_github_token
     client = llm_client or AsyncLLMClient(config)
     gh = github_client or (GitHubClient(push_token) if push_token else None)
@@ -853,6 +922,13 @@ async def address_pr_review(
     def _notify(msg: str) -> None:
         if on_stage is not None:
             on_stage(msg)
+
+    def _record_and_return(res: ResolutionResult) -> ResolutionResult:
+        append_run_metric(
+            config.AUDIT_LOG_PATH,
+            RunMetricRecord.from_result(f"{review.owner}/{review.repo}", res),
+        )
+        return res
 
     # Hard circuit breaker preventing infinite Resolver <-> Auditor ping-pong loops
     if review.existing_agent_push_count >= config.MAX_REVIEW_ROUNDS:
@@ -874,22 +950,25 @@ async def address_pr_review(
                     trace_id,
                 ),
             )
-        return ResolutionResult(
-            mode="review_fix",
-            target_number=review.pr_number,
-            success=False,
-            branch_name=review.head_branch,
-            pr_url=pr_url,
-            verification=VerificationGateReport(
-                passed=False,
-                repro_test_passed=False,
-                full_suite_passed=False,
-                ruff_clean=False,
-                diff_line_count=0,
-                protected_files_untouched=True,
-                failure_reasons=[reason],
-            ),
-            elapsed_seconds=time.monotonic() - start_time,
+        return _record_and_return(
+            ResolutionResult(
+                mode="review_fix",
+                target_number=review.pr_number,
+                success=False,
+                branch_name=review.head_branch,
+                trace_id=trace_id,
+                pr_url=pr_url,
+                verification=VerificationGateReport(
+                    passed=False,
+                    repro_test_passed=False,
+                    full_suite_passed=False,
+                    ruff_clean=False,
+                    diff_line_count=0,
+                    protected_files_untouched=True,
+                    failure_reasons=[reason],
+                ),
+                elapsed_seconds=time.monotonic() - start_time,
+            )
         )
 
     total_tokens = 0
@@ -907,9 +986,14 @@ async def address_pr_review(
         auth_token=push_token,
     )
     async with sandbox as worktree_path:
+        policy = load_repo_policy(worktree_path)
+        effective_max_diff = policy.max_diff_lines or config.MAX_DIFF_LINES
         tools = SandboxToolRegistry(
             worktree_root=worktree_path,
             test_timeout_seconds=config.TEST_TIMEOUT_SECONDS,
+            extra_protected_paths=policy.extra_protected_paths,
+            test_command=policy.test_command,
+            lint_command=policy.lint_command,
         )
 
         # --- Review-Fix Stage ---
@@ -919,7 +1003,10 @@ async def address_pr_review(
         )
         repo_tree = await _build_repo_tree_snippet(tools)
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _build_review_fix_system_prompt()},
+            {
+                "role": "system",
+                "content": _append_custom_instructions(_build_review_fix_system_prompt(), policy),
+            },
             {"role": "user", "content": _format_review_prompt(review, repo_tree=repo_tree)},
         ]
         patch_model, tokens_fix, calls_fix = await _run_agent_loop(
@@ -944,8 +1031,9 @@ async def address_pr_review(
             sandbox=sandbox,
             tools=tools,
             repro_test_file=None,
-            max_diff_lines=config.MAX_DIFF_LINES,
+            max_diff_lines=effective_max_diff,
             base_ref="HEAD",
+            extra_protected_paths=policy.extra_protected_paths,
         )
         if not verification.passed and config.MAX_SELF_HEAL_ATTEMPTS > 0:
             verification, patch, heal_tokens, heal_calls = await _attempt_self_heal(
@@ -959,6 +1047,8 @@ async def address_pr_review(
                 trace_id=trace_id,
                 repro_test_file=None,
                 config=config,
+                max_diff_lines=effective_max_diff,
+                extra_protected_paths=policy.extra_protected_paths,
                 verification=verification,
                 patch=patch,
                 notify=_notify,
@@ -1025,17 +1115,20 @@ async def address_pr_review(
                             trace_id=trace_id,
                         ),
                     )
-            return ResolutionResult(
-                mode="review_fix",
-                target_number=review.pr_number,
-                success=True,
-                branch_name=review.head_branch,
-                pr_url=pr_url,
-                patch=patch,
-                verification=verification,
-                total_tokens=total_tokens,
-                tool_calls_count=tool_calls_count,
-                elapsed_seconds=elapsed,
+            return _record_and_return(
+                ResolutionResult(
+                    mode="review_fix",
+                    target_number=review.pr_number,
+                    success=True,
+                    branch_name=review.head_branch,
+                    trace_id=trace_id,
+                    pr_url=pr_url,
+                    patch=patch,
+                    verification=verification,
+                    total_tokens=total_tokens,
+                    tool_calls_count=tool_calls_count,
+                    elapsed_seconds=elapsed,
+                )
             )
 
         if not dry_run and gh is not None:
@@ -1051,15 +1144,18 @@ async def address_pr_review(
                 ),
             )
 
-        return ResolutionResult(
-            mode="review_fix",
-            target_number=review.pr_number,
-            success=False,
-            branch_name=review.head_branch,
-            pr_url=pr_url,
-            patch=patch,
-            verification=verification,
-            total_tokens=total_tokens,
-            tool_calls_count=tool_calls_count,
-            elapsed_seconds=elapsed,
+        return _record_and_return(
+            ResolutionResult(
+                mode="review_fix",
+                target_number=review.pr_number,
+                success=False,
+                branch_name=review.head_branch,
+                trace_id=trace_id,
+                pr_url=pr_url,
+                patch=patch,
+                verification=verification,
+                total_tokens=total_tokens,
+                tool_calls_count=tool_calls_count,
+                elapsed_seconds=elapsed,
+            )
         )

@@ -25,8 +25,11 @@ def _normalize_rel_posix(rel_path: str | Path) -> str:
     return posix.lstrip("/")
 
 
-def is_protected_path(rel_path: str | Path) -> bool:
-    """Return True if the relative path matches a protected repository path."""
+def is_protected_path(
+    rel_path: str | Path,
+    extra_protected_paths: list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """Return True if the relative path matches a built-in or repo-policy protected path."""
     normalized = _normalize_rel_posix(rel_path)
     if not normalized:
         return False
@@ -43,7 +46,26 @@ def is_protected_path(rel_path: str | Path) -> bool:
     if len(parts) >= 2 and parts[0] == ".github" and parts[1] == "workflows":
         return True
 
-    return normalized in {"pyproject.toml", "uv.lock"}
+    if normalized in {
+        "pyproject.toml",
+        "uv.lock",
+        ".issue-resolver.yml",
+        ".issue-resolver.yaml",
+    }:
+        return True
+
+    for pattern in extra_protected_paths or ():
+        clean_pat = _normalize_rel_posix(pattern)
+        if not clean_pat:
+            continue
+        if clean_pat.endswith("/**"):
+            prefix = clean_pat[:-3].rstrip("/")
+            if normalized == prefix or normalized.startswith(f"{prefix}/"):
+                return True
+        elif fnmatch.fnmatch(normalized, clean_pat) or normalized == clean_pat:
+            return True
+
+    return False
 
 
 def _truncate_output(text: str, limit: int = MAX_CMD_OUTPUT_CHARS) -> str:
@@ -61,12 +83,18 @@ class SandboxToolRegistry:
         worktree_root: Path,
         test_timeout_seconds: int = 45,
         read_only_paths: set[str] | None = None,
+        extra_protected_paths: list[str] | None = None,
+        test_command: list[str] | None = None,
+        lint_command: list[str] | None = None,
     ) -> None:
         self.worktree_root = Path(worktree_root).resolve()
         self.test_timeout_seconds = test_timeout_seconds
         self.read_only_paths: set[str] = {
             _normalize_rel_posix(p) for p in (read_only_paths or set())
         }
+        self.extra_protected_paths: list[str] = list(extra_protected_paths or [])
+        self.test_command: list[str] | None = list(test_command) if test_command else None
+        self.lint_command: list[str] | None = list(lint_command) if lint_command else None
 
     def resolve_jailed_path(self, rel_path: str) -> Path:
         """Resolve a path strictly inside worktree_root or raise PermissionError."""
@@ -88,7 +116,7 @@ class SandboxToolRegistry:
     def _assert_writable(self, rel_path: str) -> Path:
         target = self.resolve_jailed_path(rel_path)
         rel_posix = target.relative_to(self.worktree_root).as_posix()
-        if is_protected_path(rel_posix):
+        if is_protected_path(rel_posix, self.extra_protected_paths):
             raise PermissionError(f"Write blocked for protected path: {rel_posix}")
         if rel_posix in self.read_only_paths:
             raise PermissionError(
@@ -310,29 +338,43 @@ class SandboxToolRegistry:
         return ["uv", "run"]
 
     async def run_pytest_raw(self, test_target: str = "tests/") -> tuple[int, str]:
-        """Run pytest inside the worktree and return (exit_code, truncated_output)."""
+        """Run pytest (or repo-configured test_command) inside the worktree."""
         safe_target = self._validate_target_path(test_target)
-        cmd = [
-            *self._uv_exec_prefix(),
-            "pytest",
-            safe_target,
-            "-q",
-            "--tb=short",
-            "-p",
-            "no:cacheprovider",
-        ]
+        if self.test_command:
+            if any("{target}" in part for part in self.test_command):
+                cmd = [part.replace("{target}", safe_target) for part in self.test_command]
+            elif safe_target in {"tests", "tests/", "."}:
+                cmd = list(self.test_command)
+            else:
+                cmd = [*self.test_command, safe_target]
+        else:
+            cmd = [
+                *self._uv_exec_prefix(),
+                "pytest",
+                safe_target,
+                "-q",
+                "--tb=short",
+                "-p",
+                "no:cacheprovider",
+            ]
         rc, output = await self._run_subprocess(cmd, timeout=self.test_timeout_seconds)
         return rc, _truncate_output(output)
 
     async def run_pytest(self, test_target: str = "tests/") -> str:
-        """Execute uv run pytest inside the worktree."""
+        """Execute pytest (or repo-configured test_command) inside the worktree."""
         rc, output = await self.run_pytest_raw(test_target)
         return f"exit_code={rc}\n{output}"
 
     async def run_ruff_raw(self, target: str = ".") -> tuple[int, str]:
-        """Run ruff check inside the worktree and return (exit_code, truncated_output)."""
+        """Run ruff check (or repo-configured lint_command) inside the worktree."""
         safe_target = self._validate_target_path(target)
-        cmd = [*self._uv_exec_prefix(), "ruff", "check", "--no-cache", safe_target]
+        if self.lint_command:
+            if any("{target}" in part for part in self.lint_command):
+                cmd = [part.replace("{target}", safe_target) for part in self.lint_command]
+            else:
+                cmd = list(self.lint_command)
+        else:
+            cmd = [*self._uv_exec_prefix(), "ruff", "check", "--no-cache", safe_target]
         rc, output = await self._run_subprocess(cmd, timeout=self.test_timeout_seconds)
         return rc, _truncate_output(output)
 

@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, model_validator
+import yaml
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SPARK_DEFAULT_BASE_URL = "https://appproxyspark-elenjicalsolutions.msappproxy.net/v1"
@@ -59,10 +60,13 @@ class Settings(BaseSettings):
     TARGET_ISSUE_LABEL: str = "agent-fix"
     AUDITOR_PR_LABEL: str = "agent-pr"
     MAX_REVIEW_ROUNDS: int = Field(default=2, ge=1, le=10)
+    ALLOWED_TRIGGER_ASSOCIATIONS: str = "OWNER,MEMBER,COLLABORATOR"
+    ALLOWED_TRIGGER_USERS: str = ""
 
-    # Sandbox & verification limits
+    # Sandbox, verification & audit log limits
     REPO_ROOT: Path = Path(".")
     WORKTREE_BASE_DIR: Path = Path("/tmp/issue-resolver-worktrees")
+    AUDIT_LOG_PATH: Path = Path(".issue-resolver-runs.jsonl")
     MAX_REPRO_ITERATIONS: int = 5
     MAX_PATCH_ITERATIONS: int = 8
     MAX_SELF_HEAL_ATTEMPTS: int = Field(default=1, ge=0, le=3)
@@ -158,6 +162,56 @@ class Settings(BaseSettings):
     def effective_github_token(self) -> str:
         """Token for opening PRs and pushing commits (prefers PAT/App token for downstream CI)."""
         return self.RESOLVER_GITHUB_TOKEN.strip() or self.GITHUB_TOKEN.strip()
+
+    @property
+    def allowed_trigger_associations_set(self) -> set[str]:
+        return {
+            item.strip().upper()
+            for item in self.ALLOWED_TRIGGER_ASSOCIATIONS.split(",")
+            if item.strip()
+        }
+
+    @property
+    def allowed_trigger_users_set(self) -> set[str]:
+        return {
+            item.strip().lower()
+            for item in self.ALLOWED_TRIGGER_USERS.split(",")
+            if item.strip()
+        }
+
+
+class RepoResolverPolicy(BaseModel):
+    """Repository-level policy loaded from `.issue-resolver.yml` or `.issue-resolver.yaml`."""
+
+    test_command: list[str] | None = None
+    lint_command: list[str] | None = None
+    extra_protected_paths: list[str] = Field(default_factory=list)
+    max_diff_lines: int | None = Field(default=None, ge=10, le=5000)
+    custom_instructions: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_commands(self) -> RepoResolverPolicy:
+        if self.test_command is not None and len(self.test_command) == 0:
+            raise ValueError("test_command must not be an empty list.")
+        if self.lint_command is not None and len(self.lint_command) == 0:
+            raise ValueError("lint_command must not be an empty list.")
+        return self
+
+
+def load_repo_policy(repo_root: Path) -> RepoResolverPolicy:
+    """Safely load optional `.issue-resolver.yml` or `.issue-resolver.yaml` from repo_root."""
+    base = Path(repo_root).expanduser().resolve()
+    for filename in (".issue-resolver.yml", ".issue-resolver.yaml"):
+        policy_path = (base / filename).resolve()
+        if not policy_path.is_relative_to(base) or not policy_path.is_file():
+            continue
+        raw = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+        if raw is None:
+            return RepoResolverPolicy()
+        if not isinstance(raw, dict):
+            raise ValueError(f"{filename} must define a YAML mapping at the top level.")
+        return RepoResolverPolicy.model_validate(raw)
+    return RepoResolverPolicy()
 
 
 @lru_cache

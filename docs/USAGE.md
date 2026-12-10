@@ -113,7 +113,8 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 | Method & Path | Response | Behavior |
 | --- | --- | --- |
 | `GET /health` | `200 OK` | Returns `{"status": "ok"}` |
-| `POST /webhook/github` | `202 Accepted` / `401` / `500` | Validates `X-Hub-Signature-256` with `hmac.compare_digest`. Deduplicates in-flight jobs per issue/PR (`{"status": "duplicate"}` if already running) and serializes per-branch operations via `JobCoordinator`. Routes `issues` (`labeled` + `TARGET_ISSUE_LABEL`) to `resolve_issue` and `pull_request_review` (`submitted` + `changes_requested` / auditor fallback on `AUDITOR_PR_LABEL` PRs) to `address_pr_review` via `BackgroundTasks`. |
+| `GET /metrics` | `200 OK` | Returns aggregated solve-rate, token spend, average latency, per-mode counts, and recent runs from `AUDIT_LOG_PATH` |
+| `POST /webhook/github` | `202 Accepted` / `401` / `500` | Validates `X-Hub-Signature-256` with `hmac.compare_digest` and enforces trigger authorization (`ALLOWED_TRIGGER_ASSOCIATIONS` / `ALLOWED_TRIGGER_USERS`). Deduplicates in-flight jobs per issue/PR (`{"status": "duplicate"}` if already running) and serializes per-branch operations via `JobCoordinator`. Routes `issues` (`labeled` + `TARGET_ISSUE_LABEL`) to `resolve_issue` and `pull_request_review` (`submitted` + `changes_requested` / auditor fallback on `AUDITOR_PR_LABEL` PRs) to `address_pr_review` via `BackgroundTasks`. |
 
 ### GitHub Webhook Events
 
@@ -134,4 +135,5 @@ Set **Payload URL** to `https://<your-host>/webhook/github`, **Content type** to
 | `GITHUB_WEBHOOK_SECRET is not configured` (HTTP 500) | Set `GITHUB_WEBHOOK_SECRET` in `.env` before starting `uvicorn`. |
 | `Invalid X-Hub-Signature-256 signature` (HTTP 401) | Confirm the webhook secret matches `GITHUB_WEBHOOK_SECRET` and Content-Type is `application/json`. |
 | Stage 1 aborts ("did not confirm a failing reproduction test on base") | Add concrete reproduction steps or a stack trace to the issue and re-apply `agent-fix`. |
+| Webhook returns `{"status": "ignored", "reason": "unauthorized_trigger"}` | The sender is not in `ALLOWED_TRIGGER_ASSOCIATIONS` (default `OWNER,MEMBER,COLLABORATOR`) or `ALLOWED_TRIGGER_USERS`. Add trusted accounts to `ALLOWED_TRIGGER_USERS` or leave both empty for private internal deployments. |
 | Stage 3 blocks push ("Ruff lint check failed" or "Diff too large") | The resolver automatically attempts up to `MAX_SELF_HEAL_ATTEMPTS` (default `1`) recovery pass with full diagnostics before blocking. If still blocked, check the diagnostic comment on the issue/PR and increase `MAX_PATCH_ITERATIONS`, `MAX_SELF_HEAL_ATTEMPTS`, or `MAX_DIFF_LINES` if legitimately needed. |

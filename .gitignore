@@ -14,11 +14,12 @@ wheels/
 .env.*
 !.env.example
 
-# Test & lint caches
+# Test, lint & run audit logs
 .pytest_cache/
 .ruff_cache/
 .coverage
 htmlcov/
+.issue-resolver-runs.jsonl
 
 # OS & editor files
 .DS_Store

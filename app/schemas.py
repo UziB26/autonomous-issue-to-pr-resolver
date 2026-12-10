@@ -85,6 +85,7 @@ class ResolutionResult(BaseModel):
     target_number: int
     success: bool
     branch_name: str
+    trace_id: str = ""
     pr_url: str | None = None
     reproduction: ReproductionResult | None = None
     patch: PatchOutcome | None = None
